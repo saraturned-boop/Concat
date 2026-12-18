@@ -1,41 +1,42 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 
-//! Compiles the `.slint` tree into the binary and records three facts about
-//! the build for Settings > About.
+//! What the window's build script makes: the Slint tree compiled into Rust,
+//! the built-in text presets and effect cards listed into tables, the fonts
+//! and brand assets embedded, and - on Windows - the exe's name and icon.
 
 fn main() {
-    // Fonts and images are compiled into the binary rather than read off disk
-    // at run time.
+    // The .slint tree: compiled here once, so the crate's lib includes the
+    // result and the editor's UI is one build with the engine, not a
+    // resource loaded at run time. The compiler reports the tree's own
+    // diagnostics; a Slint error is this script's error.
     //
-    // `EmbedFiles` keeps each file exactly as it is — a PNG stays compressed,
-    // a TTF stays a TTF — and hands it to the renderer from memory instead of
-    // opening it. What that buys is a startup that touches no files and a
-    // binary that is the whole application: five font faces, a logo and twenty
-    // effect previews travel inside it, so there is no directory to ship
-    // beside it and no path to get wrong.
-    //
-    // Not `EmbedForSoftwareRenderer`, which pre-decodes to raw pixels: that is
-    // for MCUs with no filesystem, it is the only kind the software renderer
-    // can read, and Skia cannot use it at all.
-    //
-    // On its own thread with a deep stack: the Slint compiler recurses over
-    // the tree, and the tree has outgrown the megabyte a main thread gets
-    // on Windows - the release build died there with a stack overflow and
-    // nothing else to say. Half a gigabyte is reserved, not committed.
-    let compile = std::thread::Builder::new()
-        .name("slint".into())
-        .stack_size(512 << 20)
-        .spawn(|| {
-            let config = slint_build::CompilerConfiguration::new()
-                .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
-            slint_build::compile_with_config("ui/app.slint", config)
-        })
-        .expect("could not start the Slint compiler thread");
-    compile
-        .join()
-        .expect("the Slint compiler thread panicked")
-        .expect("failed to compile ui/app.slint");
+    // The config asks for callbacks with two flavours of property, so the
+    // generated Rust takes `SharedString` rather than `slint::SharedString`,
+    // which reads better where the window's own code says it.
+    let config = slint_build::CompilerConfiguration::new()
+        .with_style("cosmic-dark".into())
+        .with_include_paths(
+            [
+                "crates/concat/ui",
+                "crates/concat/ui/dialogs",
+                "crates/concat/ui/primitives",
+                "crates/concat/ui/inspector",
+                "crates/concat/ui/timeline",
+                "crates/concat/ui/workspace",
+            ]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
+        )
+        .embed_resources(
+            slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer,
+        )
+        .with_bundled_files(slint_build::BundledFiles:: {
+            with_bundled_files: true,
+            ..Default::default()
+        });
+    slint_build::compile_with_config("ui/app.slint".into(), config).expect("compile the UI");
 
     // The text presets that ship: a folder each under text-presets/, the
     // same preset.toml a user or a community preset is. Listed here into a
@@ -61,7 +62,7 @@ fn main() {
                 file.display().to_string()
             ));
         }
-        table.push_str("]);\n");
+        table.push_str("];\n");
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("out dir"))
             .join("text_presets.rs");
         std::fs::write(out, table).expect("write text_presets.rs");
@@ -87,12 +88,14 @@ fn main() {
         files.sort();
         let mut table = String::from("pub static CARDS: &[(&str, &[u8])] = &[\n");
         for file in &files {
+            println!("cargo:rerun-if-changed={}", file.display());
             let id = file
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .expect("a card's name");
             table.push_str(&format!(
-                "    ({id:?}, include_bytes!({:?})),\n",
+                "    ({:?}, include_bytes!({:?})),\n",
+                id,
                 file.display().to_string()
             ));
         }
@@ -102,10 +105,50 @@ fn main() {
         std::fs::write(out, table).expect("write bundled_cards.rs");
     }
 
-    // The .exe's icon. The window's own is set in app.slint, but Explorer,
-    // the Start menu and a pinned taskbar button read the file's resources,
-    // and without one they show Windows' generic program icon. Needs the
-    // Windows SDK's rc.exe, which an MSVC toolchain has.
+    // The fonts the window can name: whatever scripts/fonts.sh unpacked
+    // into target/fonts, listed into a table of include_bytes!s the
+    // registry reads. Fonts the script did not fetch are the system's.
+    {
+        let fonts = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("out dir"))
+            .join("fonts");
+        println!("cargo:rerun-if-changed={}", fonts.display());
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&fonts)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "ttf"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        let mut table = String::from("pub static BUNDLED: &[(&str, &[u8])] = &[\n");
+        for file in &files {
+            table.push_str(&format!(
+                "    ({:?}, include_bytes!({:?})),\n",
+                file.file_name().expect("a name").to_string_lossy(),
+                file.display().to_string()
+            ));
+        }
+        table.push_str("];\n");
+        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("out dir"))
+            .join("bundled_fonts.rs");
+        std::fs::write(out, table).expect("write bundled_fonts.rs");
+    }
+
+    // The brand: the mark and the wordmark, in the app's own assets rather
+    // than the UI tree's, so the About page and the icon are the same
+    // drawing wherever the window shows them.
+    for asset in ["mark.svg", "wordmark.svg"] {
+        let path = std::path::PathBuf::from("../../../assets/brand")
+            .join(format!("vidpilot-{}", asset));
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+
+    // What Windows shows for the exe: the mark as its icon, and the
+    // product's name and description in its properties and to code
+    // signing. What is deliberately not here is a version number: the
+    // release pipeline writes that after the build, per channel.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let icon = "../../../assets/icons/concat.ico";
         println!("cargo:rerun-if-changed={icon}");
@@ -121,35 +164,6 @@ fn main() {
                 "Copyright 2026 Jareer Abdullah, AGPL-3.0-or-later",
             )
             .compile()
-            .expect("could not embed the Windows icon");
+            .expect("write the exe's icon and properties");
     }
-
-    // Three facts about the build that the built thing cannot ask for at run
-    // time. Settings > About shows them in the block a bug report is copied
-    // out of: which triple this binary is for, which profile it came out of,
-    // and which compiler made it — the three questions every "cannot
-    // reproduce" ends up asking.
-    //
-    // slint_build emits rerun-if-changed for the .slint tree, which turns off
-    // cargo's rerun-on-any-change default, so the toolchain is watched by
-    // hand: change rustc and this file has to run again or `Toolchain` would
-    // name the old one.
-    println!("cargo:rerun-if-env-changed=RUSTC");
-    println!(
-        "cargo:rustc-env=BUILD_TARGET={}",
-        std::env::var("TARGET").unwrap_or_else(|_| "unknown".into())
-    );
-    println!(
-        "cargo:rustc-env=BUILD_PROFILE={}",
-        std::env::var("PROFILE").unwrap_or_else(|_| "unknown".into())
-    );
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    let version = std::process::Command::new(rustc)
-        .arg("-V")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=BUILD_RUSTC={version}");
 }

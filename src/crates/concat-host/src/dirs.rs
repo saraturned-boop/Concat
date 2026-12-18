@@ -20,6 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::database;
 /// The app identifier, which is also the folder name everywhere. Every
 /// release so far has used it; a phone treats a new one as another app,
 /// so it changes only with a domain of the project's own behind it.
@@ -44,16 +45,24 @@ impl AppDirs {
     /// The platform's directories for this app, created lazily by whoever
     /// writes into them - or the `portable` folder beside the executable,
     /// when there is one.
+    ///
+    /// A database the person chose comes first of all: see `database`.
+    /// The platform's config directory holds a pointer to it, and when
+    /// that pointer reads and the folder it names is a database, the
+    /// config directory *is* the database's `config/` from here on. A
+    /// portable build has no such redirection - the portable folder is
+    /// already the whole app on a stick, and a second place for its state
+    /// beside it would be two truths where there is meant to be one.
     pub fn locate() -> Result<AppDirs, String> {
         if let Some(portable) = portable_root() {
             return Ok(AppDirs::under(&portable));
         }
         let convention = convention(std::env::consts::OS);
-        if convention == Convention::Apple {
+        let mut dirs = if convention == Convention::Apple {
             let dirs = apple(&home()?);
             adopt(&dirs.config);
             adopt(&dirs.data);
-            Ok(dirs)
+            dirs
         } else if convention == Convention::Windows {
             let config = std::env::var_os("APPDATA")
                 .map(PathBuf::from)
@@ -65,7 +74,7 @@ impl AppDirs {
             adopt(&config);
             adopt(&data);
             move_data(&config, &data);
-            Ok(AppDirs { config, data })
+            AppDirs { config, data }
         } else {
             // Linux follows the XDG split. Android arrives here too: the
             // activity names both bases before the window starts, since an
@@ -89,8 +98,17 @@ impl AppDirs {
             };
             adopt(&dirs.config);
             adopt(&dirs.data);
-            Ok(dirs)
+            dirs
+        };
+        // The platform config before any database takes its place: what
+        // the pointer lives in and what the app falls back on. Remembered
+        // for the window's own moves - making a database, importing one -
+        // which all write the pointer where the platform keeps it.
+        database::started_on(&dirs.config);
+        if let Some(root) = database::active(&dirs.config) {
+            dirs.config = root.join(database::STATE);
         }
+        Ok(dirs)
     }
 
     /// Both directories under one root. For tests, and for anyone running

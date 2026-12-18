@@ -440,8 +440,7 @@ fn one_press_makes_the_video_and_never_makes_it_twice() {
     });
 
     let dirs = dirs_at(&root);
-    let made_channel =
-        channel::make(&dirs, ContentType::Minecraft, "Minecraft clips").unwrap();
+    let made_channel = channel::make(&dirs, ContentType::Minecraft, "Minecraft clips").unwrap();
     let url = format!("http://127.0.0.1:{port}/clips/the-clip.mp4");
     concat_host::sources::add(&dirs, &made_channel, "The clip", &url).unwrap();
 
@@ -488,7 +487,10 @@ fn one_press_makes_the_video_and_never_makes_it_twice() {
             .any(|step| matches!(step, automate::Step::Fetching { .. })),
         "the fetch says its bytes"
     );
-    assert!(matches!(steps.last(), Some(automate::Step::Exporting { .. })));
+    assert!(matches!(
+        steps.last(),
+        Some(automate::Step::Exporting { .. })
+    ));
 
     // The clip is written down as made: the second press has nothing
     // left to pick, and says so rather than making the same video

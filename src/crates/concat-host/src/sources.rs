@@ -235,9 +235,8 @@ pub fn fetch(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, Halt> {
     let library = crate::channel::segments(dirs, channel).join(LIBRARY);
-    std::fs::create_dir_all(&library).map_err(|error| {
-        Halt::Failed(format!("could not make {}: {error}", library.display()))
-    })?;
+    std::fs::create_dir_all(&library)
+        .map_err(|error| Halt::Failed(format!("could not make {}: {error}", library.display())))?;
     let file = library.join(file_name(source));
     if file.is_file() {
         // Already fetched, once, and kept: the made projects read the
@@ -280,11 +279,7 @@ fn file_name(source: &Source) -> String {
         .collect();
     // Trim the separators the map left at the ends, and cap it: a name
     // a person pasted in whole is a name for the list, not for a path.
-    let name = name
-        .trim_matches('-')
-        .chars()
-        .take(48)
-        .collect::<String>();
+    let name = name.trim_matches('-').chars().take(48).collect::<String>();
     // Trimming again: a name cut at 48 can end where a separator
     // landed, and a path never ends better in one than the name did.
     let name = name.trim_matches('-').to_owned();
@@ -306,15 +301,14 @@ fn file_name(source: &Source) -> String {
 /// no dot, a longer tail, a query - a link that names no file says so
 /// by naming none.
 fn extension_of(url: &str) -> Option<String> {
-    let path = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
+    let path = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let last = path.rsplit('/').next().unwrap_or_default();
     let extension = last.rsplit_once('.')?.1;
     if (1..=5).contains(&extension.len())
-        && extension.chars().all(|character| character.is_ascii_alphanumeric())
+        && extension
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
     {
         return Some(extension.to_ascii_lowercase());
     }
@@ -364,10 +358,7 @@ fn random_below(bound: usize) -> usize {
 /// theirs.
 fn write_pool(dirs: &AppDirs, channel: &Channel, pool: &[Source]) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(pool).map_err(|error| error.to_string())?;
-    write_whole(
-        &crate::channel::folder_of(dirs, channel).join(FILE),
-        &text,
-    )
+    write_whole(&crate::channel::folder_of(dirs, channel).join(FILE), &text)
 }
 
 /// A file written whole, in one motion: a temporary file beside where
@@ -435,8 +426,13 @@ mod tests {
         let dirs = dirs_at(&root);
         let channel = channel();
         assert!(list(&dirs, &channel).unwrap().is_empty());
-        let first = add(&dirs, &channel, "The funniest", "https://example.com/clips/one.mp4")
-            .unwrap();
+        let first = add(
+            &dirs,
+            &channel,
+            "The funniest",
+            "https://example.com/clips/one.mp4",
+        )
+        .unwrap();
         let second = add(&dirs, &channel, "", "https://example.com/clips/two.mp4").unwrap();
         assert_eq!(
             list(&dirs, &channel).unwrap(),
@@ -460,7 +456,10 @@ mod tests {
         for not in ["", "  ", "ftp://example.com/one.mp4", "a file on the desk"] {
             assert!(add(&dirs, &channel, "A clip", not).is_err(), "{not:?}");
         }
-        assert!(add(&dirs, &channel, "A clip", "https://").is_err(), "too short to be one");
+        assert!(
+            add(&dirs, &channel, "A clip", "https://").is_err(),
+            "too short to be one"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -520,7 +519,13 @@ mod tests {
         let channel = channel();
         add(&dirs, &channel, "One", "https://example.com/clips/one.mp4").unwrap();
         add(&dirs, &channel, "Two", "https://example.com/clips/two.mp4").unwrap();
-        add(&dirs, &channel, "Three", "https://example.com/clips/three.mp4").unwrap();
+        add(
+            &dirs,
+            &channel,
+            "Three",
+            "https://example.com/clips/three.mp4",
+        )
+        .unwrap();
         let firsts: std::collections::HashSet<String> = (0..60)
             .map(|_| match pick(&dirs, &channel).unwrap() {
                 Pick::One(source) => source.name,
@@ -555,9 +560,18 @@ mod tests {
     /// file the link names, or the host when it names none.
     #[test]
     fn a_name_is_derived_from_the_link() {
-        assert_eq!(derived_name("https://example.com/clips/the-one.mp4"), "the-one");
-        assert_eq!(derived_name("https://example.com/clips/the-one.mp4?token=1"), "the-one");
-        assert_eq!(derived_name("https://drive.example/uc?export=download&id=1"), "drive.example");
+        assert_eq!(
+            derived_name("https://example.com/clips/the-one.mp4"),
+            "the-one"
+        );
+        assert_eq!(
+            derived_name("https://example.com/clips/the-one.mp4?token=1"),
+            "the-one"
+        );
+        assert_eq!(
+            derived_name("https://drive.example/uc?export=download&id=1"),
+            "drive.example"
+        );
         assert_eq!(derived_name("https://example.com/"), "example.com");
     }
 
@@ -583,11 +597,24 @@ mod tests {
     /// The extension a link's path ends in, when it is one.
     #[test]
     fn an_extension_is_found_or_not() {
-        assert_eq!(extension_of("https://example.com/a/b/clip.mp4").as_deref(), Some("mp4"));
-        assert_eq!(extension_of("https://example.com/a/b/clip.MOV").as_deref(), Some("mov"));
-        assert_eq!(extension_of("https://example.com/clip?x=1"), None, "no dot in the path: none");
+        assert_eq!(
+            extension_of("https://example.com/a/b/clip.mp4").as_deref(),
+            Some("mp4")
+        );
+        assert_eq!(
+            extension_of("https://example.com/a/b/clip.MOV").as_deref(),
+            Some("mov")
+        );
+        assert_eq!(
+            extension_of("https://example.com/clip?x=1"),
+            None,
+            "no dot in the path: none"
+        );
         assert_eq!(extension_of("https://example.com/uc?export=download"), None);
-        assert_eq!(extension_of("https://example.com/clip.notanextensionthatslong"), None);
+        assert_eq!(
+            extension_of("https://example.com/clip.notanextensionthatslong"),
+            None
+        );
     }
 
     /// The fetch, end to end on a server of the test's own: the link
@@ -641,7 +668,8 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, &body[..32_000]).expect("a partial");
         let mut reports = 0;
-        fetch(&dirs, &channel, &source, &cancel, &mut |_, _| reports += 1).expect("the rest arrives");
+        fetch(&dirs, &channel, &source, &cancel, &mut |_, _| reports += 1)
+            .expect("the rest arrives");
         assert_eq!(
             std::fs::read(&file).expect("the clip"),
             body,

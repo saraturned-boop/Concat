@@ -203,13 +203,8 @@ pub fn ensure_first_channel(dirs: &AppDirs, content: ContentType) {
         ContentType::Minecraft => t("onboarding.minecraftClips"),
     };
     match concat_host::channel::make(dirs, content, &name) {
-        Ok(made) => log::info!(
-            "channels: {} made as the choice's own channel",
-            made.name
-        ),
-        Err(said) => log::warn!(
-            "channels: the choice's own channel could not be made: {said}"
-        ),
+        Ok(made) => log::info!("channels: {} made as the choice's own channel", made.name),
+        Err(said) => log::warn!("channels: the choice's own channel could not be made: {said}"),
     }
 }
 

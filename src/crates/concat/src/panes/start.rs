@@ -523,7 +523,11 @@ fn count_line(clips: usize, made: usize) -> slint::SharedString {
     if clips == 0 {
         t("channels.noClips").into()
     } else {
-        tf("channels.countLine", &[&clips.to_string(), &made.to_string()]).into()
+        tf(
+            "channels.countLine",
+            &[&clips.to_string(), &made.to_string()],
+        )
+        .into()
     }
 }
 
@@ -806,7 +810,10 @@ impl StartPane {
                     .unwrap_or_default();
                 match result {
                     Ok(made) => studio.notify(
-                        &tf("channels.videoMade", &[&made.source.name, &made.video.to_string_lossy()]),
+                        &tf(
+                            "channels.videoMade",
+                            &[&made.source.name, &made.video.to_string_lossy()],
+                        ),
                         false,
                     ),
                     // The person stopped it, and knows: nothing is said.
@@ -840,8 +847,7 @@ impl StartPane {
             // pool read for it. A pool that will not read is the sheet's
             // own notice, and the sheet is up with nothing in it.
             StartMsg::ChannelOpen(id) => {
-                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned()
-                else {
+                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned() else {
                     return;
                 };
                 let mut sheet = ChannelSheet {
@@ -849,8 +855,7 @@ impl StartPane {
                     ..Default::default()
                 };
                 let read = sources::list(&studio.host.dirs, &channel).and_then(|pool| {
-                    sources::used(&studio.host.dirs, &channel)
-                        .map(|history| (pool, history))
+                    sources::used(&studio.host.dirs, &channel).map(|history| (pool, history))
                 });
                 match read {
                     Ok((pool, history)) => sheet.sources = rows_of(&pool, &history),
@@ -862,8 +867,10 @@ impl StartPane {
             // The form's Add: a clip's name and link joined to the
             // channel's pool, on the disk before the sheet shows it.
             StartMsg::ChannelSourceAdd { name, url } => {
-                let Some(channel) =
-                    self.channel_sheet.as_ref().map(|sheet| sheet.channel.clone())
+                let Some(channel) = self
+                    .channel_sheet
+                    .as_ref()
+                    .map(|sheet| sheet.channel.clone())
                 else {
                     return;
                 };
@@ -897,8 +904,7 @@ impl StartPane {
             // makes is tuned there.
             StartMsg::ChannelTune(id) => {
                 use crate::panes::settings::{PRODUCTION_PAGE, SettingsMsg};
-                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned()
-                else {
+                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned() else {
                     return;
                 };
                 studio.settings.production.channel = Some(channel);
@@ -912,8 +918,7 @@ impl StartPane {
             // its pool and its recipe go with it. Its made videos stay -
             // they are the person's, on the disk.
             StartMsg::ChannelRemove(id) => {
-                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned()
-                else {
+                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned() else {
                     return;
                 };
                 studio.confirm = Some(crate::studio::Confirm::RemoveChannel {
@@ -1058,7 +1063,10 @@ impl StartPane {
         log::info!(
             "channels: a video of {} begun, a clip of its {} clips picked at random",
             channel.name,
-            self.counts.get(&channel.id).map(|(clips, _)| *clips).unwrap_or(0),
+            self.counts
+                .get(&channel.id)
+                .map(|(clips, _)| *clips)
+                .unwrap_or(0),
         );
         spawn_long(
             move || {
@@ -1070,7 +1078,9 @@ impl StartPane {
                 result
             },
             |studio, _, _, result| {
-                studio.handle(crate::panes::Msg::Start(StartMsg::ChannelFinished { result }));
+                studio.handle(crate::panes::Msg::Start(StartMsg::ChannelFinished {
+                    result,
+                }));
             },
         );
     }
@@ -1100,7 +1110,9 @@ impl StartPane {
         }
         let mut counts = HashMap::new();
         for channel in &self.channels {
-            let clips = sources::list(dirs, channel).map(|pool| pool.len()).unwrap_or(0);
+            let clips = sources::list(dirs, channel)
+                .map(|pool| pool.len())
+                .unwrap_or(0);
             let made = sources::used(dirs, channel)
                 .map(|history| history.len())
                 .unwrap_or(0);
@@ -1117,11 +1129,10 @@ impl StartPane {
         };
         let channel = sheet.channel.clone();
         sheet.error.clear();
-        match sources::list(&studio.host.dirs, &channel)
-            .and_then(|pool| {
-                let history = sources::used(&studio.host.dirs, &channel)?;
-                Ok((pool, history))
-            }) {
+        match sources::list(&studio.host.dirs, &channel).and_then(|pool| {
+            let history = sources::used(&studio.host.dirs, &channel)?;
+            Ok((pool, history))
+        }) {
             Ok((pool, history)) => sheet.sources = rows_of(&pool, &history),
             Err(said) => {
                 sheet.sources.clear();
@@ -1141,11 +1152,7 @@ impl StartPane {
         self.channels
             .iter()
             .map(|channel| {
-                let (clips, made) = self
-                    .counts
-                    .get(&channel.id)
-                    .copied()
-                    .unwrap_or((0, 0));
+                let (clips, made) = self.counts.get(&channel.id).copied().unwrap_or((0, 0));
                 let (generating, stage, progress) = match &self.generating {
                     Some(run) if run.channel.id == channel.id => {
                         (true, run.stage as i32, run.fraction)

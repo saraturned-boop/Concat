@@ -262,10 +262,7 @@ fn unused(held: &[Channel]) -> Result<String, String> {
 /// the channel simply opens on the kind's defaults, which is what a
 /// fresh kind's own folder would have said too.
 fn seed_from_kind(dirs: &AppDirs, kind: ContentType, into: &Path) {
-    let from = dirs
-        .config
-        .join(crate::recipe::FOLDER)
-        .join(kind.as_str());
+    let from = dirs.config.join(crate::recipe::FOLDER).join(kind.as_str());
     let Ok(entries) = std::fs::read_dir(&from) else {
         return;
     };
@@ -290,8 +287,7 @@ fn seed_from_kind(dirs: &AppDirs, kind: ContentType, into: &Path) {
 /// renames over the real one, the pattern the database's own state
 /// uses, kept here within the module as the recipe keeps its own.
 fn write_registry(dirs: &AppDirs, channels: &[Channel]) -> Result<(), String> {
-    let text = serde_json::to_vec_pretty(channels)
-        .map_err(|error| error.to_string())?;
+    let text = serde_json::to_vec_pretty(channels).map_err(|error| error.to_string())?;
     let path = dirs.config.join(REGISTRY);
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(format!(
@@ -509,7 +505,10 @@ mod tests {
         let gone = remove(&dirs, &channel.id).unwrap();
         assert_eq!(gone.id, channel.id);
         assert!(list(&dirs).unwrap().is_empty());
-        assert!(!folder_of(&dirs, &channel).exists(), "the channel's state went");
+        assert!(
+            !folder_of(&dirs, &channel).exists(),
+            "the channel's state went"
+        );
         assert!(
             segments.join("a made project").is_dir(),
             "the made videos stay"

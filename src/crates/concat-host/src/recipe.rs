@@ -392,7 +392,7 @@ impl Recipe {
 /// channel's own kind, or the kind's own name. An empty string for a
 /// channel of a kind this build does not know - which only means the
 /// default it reads is the generic one, exactly as it should be.
-fn kind_of(scope: &Scope) -> &str {
+fn kind_of<'a>(scope: &'a Scope<'a>) -> &'a str {
     match scope {
         Scope::Channel(channel) => channel.kind.as_str(),
         Scope::Kind(name) => name,
@@ -489,9 +489,7 @@ mod tests {
             ],
             ..Recipe::default()
         };
-        recipe
-            .save(&dirs, &Scope::Channel(&channel))
-            .unwrap();
+        recipe.save(&dirs, &Scope::Channel(&channel)).unwrap();
         let back = Recipe::load(&dirs, &Scope::Channel(&channel)).unwrap();
         assert_eq!(back, recipe);
         // The folder is the channel's own, inside the config.
@@ -527,7 +525,11 @@ mod tests {
         assert_eq!(Recipe::default().width, 0);
         assert_eq!(Recipe::default().height, 0);
         assert!(Recipe::default().effects.is_empty());
-        assert!(Recipe::default_for(ContentType::GreenScreen).effects.is_empty());
+        assert!(
+            Recipe::default_for(ContentType::GreenScreen)
+                .effects
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -586,8 +588,11 @@ mod tests {
         let channel = channel();
         let folder = Scope::Channel(&channel).folder(&dirs);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(FILE), br#"{"width":1080,"height":1920,"fill":false,"musicVolume":0.2}"#)
-            .unwrap();
+        std::fs::write(
+            folder.join(FILE),
+            br#"{"width":1080,"height":1920,"fill":false,"musicVolume":0.2}"#,
+        )
+        .unwrap();
         let back = Recipe::load(&dirs, &Scope::Channel(&channel)).unwrap();
         assert_eq!(back.width, 1080);
         assert_eq!(back.height, 1920);
@@ -626,9 +631,7 @@ mod tests {
         // Dropping the slot leaves the recipe's own file alone.
         Recipe::drop_asset(&dirs, &scope, "background");
         assert!(!scope.folder(&dirs).join("background.png").is_file());
-        Recipe::default()
-            .save(&dirs, &scope)
-            .unwrap();
+        Recipe::default().save(&dirs, &scope).unwrap();
         Recipe::drop_asset(&dirs, &scope, "background");
         assert!(scope.folder(&dirs).join(FILE).is_file());
         let _ = std::fs::remove_dir_all(&root);

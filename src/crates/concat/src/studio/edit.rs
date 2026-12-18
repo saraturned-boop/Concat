@@ -175,15 +175,13 @@ impl Studio {
             // The channel goes, its made videos staying - said plainly in
             // the question, because that is the one thing a person needs
             // to know before they say yes.
-            Confirm::RemoveChannel { name, .. } => {
-                crate::ui::ConfirmData {
-                    open: true,
-                    title: t("channels.removeTitle").into(),
-                    message: tf("channels.removeMessage", &[name]).into(),
-                    action: t("channels.remove").into(),
-                    ..Default::default()
-                }
-            }
+            Confirm::RemoveChannel { name, .. } => crate::ui::ConfirmData {
+                open: true,
+                title: t("channels.removeTitle").into(),
+                message: tf("channels.removeMessage", &[name]).into(),
+                action: t("channels.remove").into(),
+                ..Default::default()
+            },
             // Subtitles are an export too, and replaced the same way.
             Confirm::ReplaceExport { path } | Confirm::ReplaceSubtitles { path } => {
                 crate::ui::ConfirmData {

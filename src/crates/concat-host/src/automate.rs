@@ -640,8 +640,8 @@ pub fn generate(
     let folder = crate::channel::segments(dirs, channel);
     let location = folder.to_string_lossy().into_owned();
     let name = free_name(Path::new(&location), &source.name);
-    let project = produce(dirs, &Scope::Channel(channel), &clip, &location, &name)
-        .map_err(Fault::Make)?;
+    let project =
+        produce(dirs, &Scope::Channel(channel), &clip, &location, &name).map_err(Fault::Make)?;
     // The project exists: the clip is spent, whatever the writing of
     // the video below does, and the person's made project is on the
     // launch screen as any project is.
@@ -758,12 +758,16 @@ fn export_made(
         );
         // The reader pool's idle decoders let go first: the worker's
         // own need the sessions the chip has few of.
-        crate::scheduler().pool().close_idle(std::time::Duration::ZERO);
-        if let Some(result) =
-            crate::export_apart::run(&program, &order, cancel, &mut |step| {
-                progress(step.frame, step.total);
-            })
-        {
+        crate::scheduler()
+            .pool()
+            .close_idle(std::time::Duration::ZERO);
+        let running = crate::export_apart::run(
+            &program,
+            &order,
+            cancel,
+            &mut |step: crate::export::Progress| progress(step.frame, step.total),
+        );
+        if let Some(result) = running {
             return result.map(|_| video);
         }
     }
@@ -776,10 +780,12 @@ fn export_made(
     };
     let titles = titles.into_iter().map(|title| title.clip).collect();
     let request = export::request_for(&document, &project_dir, &spec, titles);
-    export::run(&request, cancel, &mut |step| {
-        progress(step.frame, step.total);
-    })
-    .map(|_| video)
+    let written = export::run(
+        &request,
+        cancel,
+        &mut |step: crate::export::Progress| progress(step.frame, step.total),
+    );
+    written.map(|_| video)
 }
 
 /// The name a made project takes in the channel's segments folder: the

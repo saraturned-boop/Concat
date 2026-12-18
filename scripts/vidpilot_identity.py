@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Jareer Abdullah
-"""VidPilot's fixed build identity.
+"""VidPilot's fixed build identity — the one source of the package name and
+the signing key every build depends on.
 
-The one source of the package name and the signing key every build
-depends on.
-
-These values are PERMANENT. They were invented once, on 2026-12-19, and
-they must never change again: whatever happens, every VidPilot build on
-every machine - a laptop, a cloud sandbox, CI - produces the same Android
-package id and signs with the same key, so one build always installs over
-another.
+These values are PERMANENT. They were invented once, on 2026-12-19, and they
+must never change again: whatever happens, every VidPilot build on every
+machine — a laptop, a cloud sandbox, CI — produces the same Android package
+id and signs with the same key, so one build always installs over another.
 
 The covenant, in three rules:
 
@@ -17,18 +14,17 @@ The covenant, in three rules:
     what `android-native/app/build.gradle.kts` says, and refuses to build
     on drift.
 2.  The release keystore is committed to the repository, base64 in
-    `build/signing/vidpilot-release.keystore.b64`, and pinned by the
-    SHA-256 below. It is a self-signed key made on purpose to be public in
-    this repository - it is not a distributor secret; its whole value is
-    being the SAME key everywhere, forever. Never regenerate it, never
-    replace it.
-3.  The passwords are constants, not secrets: the key travels with the
-    code, so guarding the password would guard nothing. They are part of
-    the identity and never change either.
+    `build/signing/vidpilot-release.keystore.b64`, and pinned by the SHA-256
+    below. It is a self-signed key made on purpose to be public in this
+    repository — it is not a distributor secret; its whole value is being
+    the SAME key everywhere, forever. Never regenerate it, never replace it.
+3.  The passwords are constants, not secrets: the key travels with the code,
+    so guarding the password would guard nothing. They are part of the
+    identity and never change either.
 
-If a fingerprint ever stops matching, something is wrong: stop,
-investigate, report. Do not "fix" it by generating a new key - that would
-orphan every installed VidPilot.
+If a fingerprint ever stops matching, something is wrong: stop, investigate,
+report. Do not "fix" it by generating a new key — that would orphan every
+installed VidPilot.
 """
 
 from __future__ import annotations
@@ -37,12 +33,12 @@ import base64
 import hashlib
 import pathlib
 
-# - the product -------------------------------------------------------------
+# ── The product ──────────────────────────────────────────────────────
 
 PRODUCT_NAME = "VidPilot"
 
 # The Android application id: VidPilot's own, invented once, fixed forever.
-# (The Kotlin `namespace` stays `app.concat.editor` - it is internal code
+# (The Kotlin `namespace` stays `app.concat.editor` — it is internal code
 # wiring, and the UniFFI bindings are generated into it; only the installed
 # app's identity is VidPilot's.)
 ANDROID_APPLICATION_ID = "app.vidpilot.studio"
@@ -55,18 +51,18 @@ DESKTOP_PROFILE = "app"
 DESKTOP_FAST_PROFILE = "quick"
 DESKTOP_BINARY = "concat"
 
-# - the fixed release signing identity -------------------------------------
-# A 4096-bit RSA self-signed code-signing certificate, in one PKCS12 that
-# is both the Android keystore and the Windows .pfx. Generated once,
-# committed, pinned. Valid for a hundred years: 2026-12-19 to 2126-12-19.
+# ── The fixed release signing identity ───────────────────────────
+# A 4096-bit RSA self-signed code-signing certificate, in one PKCS12 that is
+# both the Android keystore and the Windows .pfx. Generated once, committed,
+# pinned. Valid for a hundred years: 2026-12-19 to 2126-12-19.
 
 KEYSTORE_ALIAS = "vidpilot"
 KEYSTORE_PASSWORD = "vidpilot-fixed-release-key"
 KEY_PASSWORD = KEYSTORE_PASSWORD
 
-# Committed (base64, text) in the repository - the portable form.
+# Committed (base64, text) in the repository — the portable form.
 KEYSTORE_B64_REL = "build/signing/vidpilot-release.keystore.b64"
-# Materialized (binary) on the machine that builds - never committed.
+# Materialized (binary) on the machine that builds — never committed.
 KEYSTORE_REL = "build/signing/vidpilot-release.keystore"
 
 # The pins. SHA-256 of the keystore file as committed:
@@ -81,7 +77,7 @@ CERT_NOT_BEFORE = "2026-12-19T00:00:00"
 CERT_NOT_AFTER = "2126-12-19T00:00:00"
 CERT_SERIAL_HEX = "0x1473cfe0c08d127321cbeb61732c1e431fc57eec"
 
-# - helpers ------------------------------------------------------------------
+# ── Helpers ─────────────────────────────────────────────────────
 
 
 def keystore_bytes_pinned(raw: bytes) -> bool:
@@ -97,7 +93,7 @@ def cert_sha256_bytes() -> bytes:
 
 def digest_matches_pinned(token: str) -> bool:
     """True when a digest string printed by a signing tool (hex, colon-hex
-    or base64 - tools print it differently) is the pinned certificate's."""
+    or base64 — tools print it differently) is the pinned certificate's."""
     t = token.strip().replace(":", "").replace(" ", "")
     try:
         if len(t) == 64:

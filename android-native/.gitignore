@@ -7,3 +7,7 @@ local.properties
 app/src/main/jniLibs/
 app/src/main/java/uniffi/
 uniffi-bindgen/Cargo.lock
+
+# VidPilot's fixed release signing, written by scripts/vidpilot_build.py
+# (signing init / build android); machine-local path, never committed.
+keystore.properties

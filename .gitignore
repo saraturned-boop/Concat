@@ -61,3 +61,11 @@ desktop.ini
 
 # Audits are working notes for whoever runs them, not part of the source
 audit/
+
+# VidPilot Build Tool: machine-local artifacts. The committed identity is
+# build/signing/vidpilot-release.keystore.b64 (kept below); the binary
+# keystore it decodes to, the build logs and dist/ output stay out of git.
+/build/signing/*
+!/build/signing/*.b64
+/build/logs/
+/dist/

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -25,6 +27,19 @@ val concatVersionCode: Int = concatVersion.substringBefore('-').split('.').map {
 // (-Pabis=arm64-v8a,x86_64 for an emulator on an x86_64 runner).
 val abis: List<String> = (findProperty("abis") as String? ?: "arm64-v8a").split(',').map { it.trim() }
 
+// VidPilot's fixed release signing identity: scripts/vidpilot_build.py
+// (`signing init`) writes keystore.properties beside this project, and a
+// release build signs with the key committed to the repository
+// (build/signing/vidpilot-release.keystore.b64, pinned by sha256 in
+// scripts/vidpilot_identity.py) - the same key on every machine, so one
+// build installs over another. Without the file - a CI checkout, a UI-only
+// build - the debug key signs as before.
+val keystoreProperties = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.isFile) f.inputStream().use { load(it) }
+}
+val vidpilotKey = keystoreProperties.getProperty("storeFile") != null
+
 android {
     namespace = "app.concat.editor"
     compileSdk = 35
@@ -32,8 +47,10 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        // The shipping app's id: this replaces the Slint app on the phone.
-        applicationId = "app.concat.editor"
+        // The shipping app's id: VidPilot's own fixed identity
+        // (scripts/vidpilot_identity.py), invented once, never changed; a
+        // fresh install beside the Concat-era app.
+        applicationId = "app.vidpilot.studio"
         minSdk = 26
         targetSdk = 35
         versionCode = concatVersionCode
@@ -45,12 +62,27 @@ android {
         buildConfigField("boolean", "SMOKE", (findProperty("smoke") == "true").toString())
     }
 
+    signingConfigs {
+        // VidPilot's fixed release key, when keystore.properties is there
+        // (see the keystoreProperties vals above).
+        if (vidpilotKey) {
+            create("vidpilot") {
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                storeType = keystoreProperties.getProperty("storeType") ?: "PKCS12"
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed with the debug key here; a release's APK is signed over
-            // again with the repository's key in CI (mobile.yml).
-            signingConfig = signingConfigs.getByName("debug")
+            // The fixed VidPilot key when keystore.properties is there; the
+            // debug key otherwise, as before (a CI release re-signs with the
+            // repository's own secret; mobile.yml).
+            signingConfig = if (vidpilotKey) signingConfigs.getByName("vidpilot")
+                            else signingConfigs.getByName("debug")
         }
     }
 
@@ -132,7 +164,7 @@ abstract class ConcatLocales : DefaultTask() {
             .replace("\n", "\\n")
         if (formatted) {
             out = out.replace("%", "%%")
-            out = Regex("""\{(\d+)\}""").replace(out) { "%${it.groupValues[1].toInt() + 1}\$s" }
+            out = Regex("""\{(\d+)\}""").replace(out) { "%${it.groupValues[1].toInt() + 1}$\$s" }
         }
         if (out.startsWith("@") || out.startsWith("?")) out = "\\" + out
         return out

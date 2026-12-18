@@ -142,6 +142,7 @@ The owner judges the product largely on **speed**. A change that measurably slow
 | `docs/MCP.md` | How to point an MCP client at VidPilot; the tool list. |
 | `models/manifest.toml` | Every downloadable model (checked by CI). |
 | `scripts/locales.py`, `scripts/models.py` | String and model inventories (CI-checked). |
+| `scripts/vidpilot_build.py`, `scripts/vidpilot_identity.py` | **The VidPilot Build Tool** (section 8a) and the fixed identity it stands on. |
 
 Dependency arrows point one way (`src/README.md`): if you ever want `concat-core` to depend on `concat-media`, something is in the wrong crate.
 
@@ -217,6 +218,30 @@ python android-native/scripts/icons_from_slint.py   # after changing src/crates/
 
 Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an agent), `CONTRIBUTING.md` (checks and licence terms), `scripts/editor-preview-sop.md` (preview workflow).
 
+## 8a. The VidPilot Build Tool — `scripts/vidpilot_build.py`
+
+One entry point for building the product, on any machine or cloud sandbox that has Python 3 (standard library only, no dependencies):
+
+```sh
+python3 scripts/vidpilot_build.py doctor            # everything checked, nothing built (fast, safe)
+python3 scripts/vidpilot_build.py build android     # the Android APK (engine + Compose app)
+python3 scripts/vidpilot_build.py build pc          # the desktop app (cargo --profile app)
+python3 scripts/vidpilot_build.py verify [artifact] # errors and problems in an APK / exe / bundle
+python3 scripts/vidpilot_build.py smoke [bundle]    # the repo's own smoke scripts on a build
+python3 scripts/vidpilot_build.py signing init|verify|show
+```
+
+**The rule: never build unless the owner asks.** The agent never runs `build`/`smoke` unless the owner's message explicitly asks for a build. `doctor`, `verify` and `signing verify` are always safe, cheap (nothing is compiled), and the right way to check the project and the environment before reporting. When a build is asked for, it goes through this tool — not raw commands — because the tool adds the pre-flight checks, the fixed signing and the resource limits.
+
+**The fixed identity (never, ever change it).** `scripts/vidpilot_identity.py` is the single source of truth:
+
+- the Android application id `app.vidpilot.studio`, invented once, never changed — doctor verifies `build.gradle.kts` says it and refuses to build on drift;
+- the release keystore committed to the repository (`build/signing/vidpilot-release.keystore.b64`) and pinned by SHA-256 — every release APK is signed with this same key on every machine, so one build always installs over another. The password is a public constant, not a secret: the key travels with the code by design.
+
+Never regenerate, never replace, never "fix" a fingerprint mismatch by making a new key — that orphans every installed VidPilot. A mismatch means something is wrong; investigate and report it.
+
+Light on the machine: parallelism capped below the core count (`--jobs` overrides), children run nice'd, gradle runs `--no-daemon`, nothing is ever cleaned, every build logs to `build/logs/`, artifacts land in `dist/`.
+
 ## 9. Definition of Done — all boxes must be true
 
 1. [ ] **Audited first (R2):** searched for an existing implementation; extended it instead of duplicating it.
@@ -276,7 +301,7 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
 
 - كل تعديل (ميزة، إصلاح، واجهة، إعداد) يجب أن يطبق **على النسختين معاً**. التعديل الذي يعمل على ويندوز فقط أو أندرويد فقط يُعد غير منجز.
 - المعمارية تحدد الطريقة:
-  - **العمل على مستوى المحرك (حزم Rust في `src/crates/`)** تستفيده منه النسختان تلقائياً — هذه الطبقة المفضلة: أضف القدرة في المحرك واعرضها عبر `concat-api` فتحصل عليها واجهة الحاسوب والهاتف وسطر الأوامر ووكلاء MCP دفعة واحدة.
+  - **العمل على مستوى المحرك (حزم Rust في `src/crates/`)** تستفيده منه النسختان تلقائياً — هذه الطبقة المفضلة: أضف القدرة في المحرك واعرضها عبر `concat-api` فتحصل عليها واجه الحاسوب والهاتف وسطر الأوامر ووكلاء MCP دفعة واحدة.
   - **العمل على مستوى الواجهة يجب تنفيذه مرتين**: مرة في Slint (`src/crates/concat/`) ومرة في Compose (`android-native/app/src/main/java/app/concat/editor/ui/`). إن لم تستطع إكمال الجانبين في جلسة واحدة، فصرّح بذلك صراحةً في تقريرك وفي رسالة الالتزام، واترك ملاحظة واضحة عن الناقص في المنصة الأخرى.
 - لا تتجاوز منصة بصمت أبداً، ولا تعلن إنجاز مهمة ومنصة واحدة معطلة أو غير مبنية.
 - حافظ على قابلية بناء تطبيق أندرويد: `./gradlew :app:assembleDebug` (يعمل حتى بدون المحرك عبر `FakeEngineBridge`)، وتغييرات المحرك تحتاج إضافةً بناء `android-native/build-rust.sh`.
@@ -395,6 +420,30 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
 - أندرويد (إعداد مرة واحدة: NDK وJDK 17 وcargo-ndk): من `src/`: `scripts/ffmpeg-mobile.sh aarch64-linux-android` ثم `scripts/sherpa-mobile.sh aarch64-linux-android` ثم `scripts/android-libs.sh aarch64-linux-android`، ثم من `android-native/`: `./build-rust.sh release` ثم `./gradlew assembleRelease`. ولبناء الواجهة فقط على أي جهاز: `./gradlew :app:assembleDebug`.
 - بعد تعديل `icons.slint`: `python android-native/scripts/icons_from_slint.py`.
 - مستندات مفيدة: `src/README.md`، `docs/MCP.md`، `CONTRIBUTING.md`، `scripts/editor-preview-sop.md`.
+
+## 8a. أداة البناء VidPilot — `scripts/vidpilot_build.py`
+
+نقطة دخول واحدة لبناء المنتج، على أي جهاز أو بيئة سحابية فيها Python 3 (المكتبة القياسية فقط، دون أي تبعيات):
+
+```sh
+python3 scripts/vidpilot_build.py doctor            # فحص كل شيء دون بناء أي شيء (سريع وآمن)
+python3 scripts/vidpilot_build.py build android     # تطبيق أندرويد (المحرك + تطبيق Compose)
+python3 scripts/vidpilot_build.py build pc          # تطبيق الحاسوب (cargo --profile app)
+python3 scripts/vidpilot_build.py verify [artifact] # أخطاء ومشاكل ملف APK / exe / حزمة
+python3 scripts/vidpilot_build.py smoke [bundle]    # سكربتات الفحص نفسها على بناء جاهز
+python3 scripts/vidpilot_build.py signing init|verify|show
+```
+
+**القاعدة: لا بناء إلا بطلب المالك.** لا يشغّل الوكيل `build`/`smoke` إلا إذا طلب المالك البناء صراحةً في رسالته. أما `doctor` و`verify` و`signing verify` فآمنة ورخيصة دائماً (لا تجمّع شيئاً)، وهي الطريقة الصحيحة لفحص المشروع والبيئة قبل التقرير. وإذا طُلب البناء فيمرّ عبر هذه الأداة لا بالأوامر الخام، لأنها تضيف فحوصات ما قبل البناء والتوقيع الثابت وحدود الموارد.
+
+**الهوية الثابتة (لا تتغير أبداً).** ملف `scripts/vidpilot_identity.py` هو المصدر الوحيد للحقيقة:
+
+- معرّف تطبيق أندرويد `app.vidpilot.studio`، ابتُكر مرة واحدة ولا يتغير — تفحص الأداة أن `build.gradle.kts` يقوله وترفض البناء عند الاختلاف؛
+- مفتاح التوقيع ملتزم داخل المستودع (`build/signing/vidpilot-release.keystore.b64`) مثبّت ببصمة SHA-256 — كل نسخة إصدار توقّع بالمفتاح نفسه على كل جهاز، فتثبّت أي نسخة فوق سابقتها. كلمة المرور ثابت معلَن وليست سراً: المفتاح يسافر مع الكود بتصميم.
+
+لا تولّد المفتاح من جديد أبداً، ولا تستبدله، ولا "تصلح" اختلاف البصمة بإنشاء مفتاح جديد — ذلك يفقد كل نسخة مثبتة من VidPilot هويتها. الاختلاف يعني أن شيئاً ما خطأ: افحصه وبلّغ عنه.
+
+خفيفة على الجهاز: التوازي مقيّد دون عدد الأنوية (`--jobs` للتجاوز)، والعمليات تعمل بأولوية منخفضة، وgradle يعمل `--no-daemon`، ولا يُنظَّف شيء أبداً، وكل بناء يسجل في `build/logs/`، والمنتجات في `dist/`.
 
 ## 9. تعريف الإنجاز — يجب أن تتحقق كلها قبل الإبلاغ
 

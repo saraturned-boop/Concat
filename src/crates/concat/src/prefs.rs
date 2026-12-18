@@ -359,6 +359,15 @@ pub struct Preferences {
     /// [`Preferences::project_folder`], which answers only while it is a
     /// folder; written through [`Preferences::remember_project_folder`].
     pub last_project_location: Option<String>,
+    /// What the app makes, as the first-run choice on the launch screen
+    /// named it: "green-screen" or "minecraft", by
+    /// `concat_host::database::ContentType::as_str`. `None` until chosen,
+    /// and then the launch screen asks again. Kept here while no database
+    /// holds the choice - and on a portable build, whose folder *is* the
+    /// database; once a database has been made or imported its own file
+    /// is the truth and this mirrors it, so the choice is not asked twice.
+    #[serde(default)]
+    pub content_type: Option<String>,
     /// The interface size picked in Settings > Appearance, as a percent of
     /// the display's own scale: one of [`UI_SCALES`]. `None` - written when
     /// System is picked, and what a file from before the choice existed

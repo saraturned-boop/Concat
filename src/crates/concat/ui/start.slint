@@ -149,6 +149,26 @@ export struct StartData {
     sort: int,
 }
 
+/// The first-run choice, as the overlay over the launch screen carries
+/// it - the same shape the other sheets' state takes, and for the same
+/// reason: one overlay's worth of state, so a partial update can never
+/// show half of two choices.
+export struct OnboardingData {
+    /// The choice is asked: the overlay is up over the middle of the
+    /// screen. Nothing under it is reachable - there is nothing there
+    /// yet to reach, which is why the choice is asked before anything
+    /// else.
+    needed: bool,
+    /// The two kinds of content are up: the first button was pressed.
+    /// Down again - with `needed` - once the choice has landed, wherever
+    /// it landed.
+    choosing: bool,
+    /// Non-empty: the notice under the cards, saying why what was picked
+    /// did not take. A picker dismissed says nothing - it changed
+    /// nothing.
+    error: string,
+}
+
 // ── the small parts ──────────────────────────────────────────────────────
 
 // The shape of a frame: a box of the frame's own proportions inside a
@@ -2148,6 +2168,348 @@ component NarrowHome inherits Rectangle {
     }
 }
 
+// The chroma key's own green, as the green-screen card's mark wears it.
+// Not a theme token: the launch screen owns no green, and this green is
+// a fact of the world - every green screen ever keyed was this colour -
+// rather than a choice of the palette.
+export component GreenScreenMark inherits Rectangle {
+    in property <length> room: 52px;
+
+    width: root.room;
+    height: root.room;
+
+    // The Shorts shape itself, upright, filled with the keying green: the
+    // card says what it is without a word - a green upright frame to key
+    // onto.
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.room * 0.5625 * 0.86;
+        height: root.room * 0.86;
+        border-radius: 5px;
+        background: #00b140;
+        border-width: 1px;
+        border-color: #ffffff40;
+    }
+}
+
+// The Minecraft card's mark: a cube, outlined - the block the whole game
+// is made of, at the size a card's mark wants. Lucide's `box`, drawn on
+// the 24 grid the icon set comes from.
+export component CubeMark inherits Path {
+    in property <length> size: 52px;
+    in property <brush> tint: Theme.fg;
+
+    width: root.size;
+    height: root.size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.tint;
+    stroke-width: root.size * 1.9 / 24;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    commands: "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"
+        + "m3.3 7 8.7 5 8.7-5"
+        + "M12 22V12";
+}
+
+// One of the two kinds of content the first-run choice offers: a mark of
+// its own drawn above, its name, and the line that says what the kind is.
+// The whole card is the verb - a kind is not looked at, it is taken.
+component TypeCard inherits Pressable {
+    /// 0 the green-screen shorts, 1 the Minecraft clips: which mark the
+    /// card draws, and which index it answers with.
+    in property <int> kind;
+    in property <string> title;
+    in property <string> note;
+
+    label: root.title;
+    radius: 16px;
+    background: root.lit || root.down ? Theme.launch-raised : Theme.launch-field;
+
+    animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+    callback chosen(index: int);
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            alignment: center;
+            padding-top: 4px;
+
+            if root.kind == 0: GreenScreenMark {
+                room: 52px;
+            }
+
+            if root.kind == 1: CubeMark {
+                size: 52px;
+                tint: Theme.fg;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+
+            Text {
+                text: root.title;
+                color: Theme.fg;
+                font-size: 17px;
+                font-weight: Theme.weight-title;
+                overflow: elide;
+            }
+        }
+
+        // What the kind is, in the card's own width, wrapped: the line
+        // that decides the choice, given room to be read.
+        Text {
+            text: root.note;
+            color: Theme.fg-dim;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+
+    clicked => { root.chosen(root.kind); }
+}
+
+// The first-run choice, over the middle of the launch screen. A scrim and
+// one card - the launch screen's own surface, its own words, its own
+// verbs - because the choice is not a dialog that happened to open but
+// the screen itself asking before anything else is on it.
+//
+// Two steps, both in the card: the button that asks, and the answer - the
+// two kinds side by side (stacked in a narrow window, the way the homes
+// below stack) with the import verb under them, for a database that
+// already exists: from another machine, a backup, or a folder this app
+// lost sight of when its drive went away. Importing is the first step of
+// the choice as much as the second is the first's follow-through.
+//
+// No dismiss: the choice is the way in. A picker dismissed comes back to
+// the cards; a fault says itself under them and the choice stands.
+component Onboarding inherits Rectangle {
+    in property <OnboardingData> data;
+    /// The button was pressed: the two kinds come up.
+    callback begin();
+    /// One of the two kinds was taken. Where the database goes is asked
+    /// for next, over the whole window, and the answer comes back to the
+    /// window's own wiring - the cards simply wait out the picker.
+    callback choose(index: int);
+    /// Import a database that already exists.
+    callback import();
+
+    background: Theme.overlay;
+
+    /// Too narrow for the two kinds side by side: they stack, the way
+    /// the homes below stack.
+    property <bool> narrow: root.width < 560px;
+
+    card := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(root.narrow ? 420px : 600px, root.width - 32px);
+        height: Math.min(content.preferred-height, root.height - 32px);
+        border-radius: 18px;
+        background: Theme.launch-panel;
+        clip: true;
+
+        content := VerticalLayout {
+            padding: 28px;
+            spacing: 18px;
+
+            // ── the button that asks ────────────────────────────────
+            if !root.data.choosing: VerticalLayout {
+                spacing: 20px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: I18n.t("onboarding.oneChoiceToBegin");
+                    color: Theme.fg;
+                    font-size: 21px;
+                    font-weight: Theme.weight-title;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: I18n.t("onboarding.oneChoiceNote");
+                    color: Theme.fg-muted;
+                    font-size: Theme.fs;
+                    wrap: word-wrap;
+                }
+
+                ask := Pressable {
+                    label: I18n.t("onboarding.chooseWhatYouMake");
+                    height: 56px;
+                    radius: 14px;
+                    // The one filled verb on the card, the way New
+                    // project is the one filled verb on the page: the
+                    // page's ink rather than the accent - the choice is
+                    // of the app, not a highlight of it.
+                    property <color> ink: Theme.launch-page;
+                    background: ask.down
+                        ? Theme.fg.with-alpha(0.82)
+                        : ask.lit
+                            ? Theme.fg.with-alpha(0.9)
+                            : Theme.fg;
+
+                    animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Text {
+                            text: I18n.t("onboarding.chooseWhatYouMake");
+                            color: ask.ink;
+                            font-size: Theme.fs-xl;
+                            font-weight: Theme.weight-title;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    clicked => { root.begin(); }
+                }
+            }
+
+            // ── the two kinds ───────────────────────────────────────
+            if root.data.choosing: VerticalLayout {
+                spacing: 16px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: I18n.t("onboarding.whatDoYouMake");
+                    color: Theme.fg;
+                    font-size: 21px;
+                    font-weight: Theme.weight-title;
+                    wrap: word-wrap;
+                }
+
+                if !root.narrow: HorizontalLayout {
+                    spacing: 14px;
+
+                    TypeCard {
+                        horizontal-stretch: 1;
+                        kind: 0;
+                        title: I18n.t("onboarding.greenScreen");
+                        note: I18n.t("onboarding.greenScreenNote");
+                        chosen(index) => { root.choose(index); }
+                    }
+
+                    TypeCard {
+                        horizontal-stretch: 1;
+                        kind: 1;
+                        title: I18n.t("onboarding.minecraftClips");
+                        note: I18n.t("onboarding.minecraftClipsNote");
+                        chosen(index) => { root.choose(index); }
+                    }
+                }
+
+                if root.narrow: VerticalLayout {
+                    spacing: 14px;
+
+                    TypeCard {
+                        kind: 0;
+                        title: I18n.t("onboarding.greenScreen");
+                        note: I18n.t("onboarding.greenScreenNote");
+                        chosen(index) => { root.choose(index); }
+                    }
+
+                    TypeCard {
+                        kind: 1;
+                        title: I18n.t("onboarding.minecraftClips");
+                        note: I18n.t("onboarding.minecraftClipsNote");
+                        chosen(index) => { root.choose(index); }
+                    }
+                }
+
+                // The way a database that already exists becomes this
+                // app's own: under the two kinds, quiet - the kinds are
+                // the answer the first run usually gives, and the import
+                // is the one a returning machine does.
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 9px;
+
+                    import-one := Pressable {
+                        label: I18n.t("onboarding.importInstead");
+                        height: 38px;
+                        radius: 10px;
+                        background: import-one.lit || import-one.down
+                            ? Theme.launch-raised
+                            : Colors.transparent;
+
+                        animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 9px;
+
+                            Icon {
+                                glyph: Glyph.import;
+                                size: 15px;
+                                tint: import-one.lit ? Theme.fg : Theme.fg-muted;
+                            }
+
+                            Text {
+                                text: I18n.t("onboarding.importInstead");
+                                color: import-one.lit ? Theme.fg : Theme.fg-muted;
+                                font-size: Theme.fs-lg;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        clicked => { root.import(); }
+                    }
+                }
+
+                // The notice: what was picked and did not take, said in
+                // the interface's language. Cleared with the next try.
+                if root.data.error != "": Rectangle {
+                    height: notice.preferred-height;
+
+                    notice := Rectangle {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        border-radius: Theme.r;
+                        background: Theme.danger-soft;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: start;
+                                padding-top: 2px;
+
+                                Icon {
+                                    glyph: Glyph.alert;
+                                    size: 13px;
+                                    tint: Theme.danger;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.data.error;
+                                color: Theme.danger;
+                                font-size: Theme.fs;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The launch screen: the window's own ground under all of it - no card
 // round the whole thing, no shadow. A setup screen is not a dialog floating
 // over something; it *is* the window. Two shapes by the width it is given,
@@ -2163,6 +2525,12 @@ export component StartScreen inherits Rectangle {
     in property <bool> busy;
     /// "0.2.7"
     in property <string> version;
+    /// The first-run choice, over the middle of the screen: what the app
+    /// will make, and where its database lives. Up once, on the launch
+    /// the content type is not yet known; down for good once the choice
+    /// has landed - made, imported, or kept in the settings on a
+    /// portable build.
+    in property <OnboardingData> onboarding;
 
     /// Put up the sheet a new project is described on.
     callback compose();
@@ -2179,6 +2547,12 @@ export component StartScreen inherits Rectangle {
     callback sort-changed(sort: int);
     /// One of the page's links, by name; see `start::link` in Rust.
     callback link(name: string);
+    /// The first-run choice's three verbs: the button that asks, one of
+    /// the two kinds taken, and the import of a database that already
+    /// exists.
+    callback onboarding-begin();
+    callback onboarding-choose(index: int);
+    callback onboarding-import();
 
     property <bool> narrow: root.width < 680px;
 
@@ -2221,6 +2595,21 @@ export component StartScreen inherits Rectangle {
         forget-recent(path) => { root.forget-recent(path); }
         search-edited(query) => { root.search-edited(query); }
         link(name) => { root.link(name); }
+    }
+
+    // Declared last so it paints over whichever home is showing: the
+    // first-run choice stands over the middle of the screen, whichever
+    // shape the screen has taken. Its scrim takes the pointer, so nothing
+    // under it is reached - and nothing under it is lost, for the homes
+    // below keep their state while the overlay is up.
+    if root.onboarding.needed: Onboarding {
+        width: root.width;
+        height: root.height;
+        data: root.onboarding;
+
+        begin => { root.onboarding-begin(); }
+        choose(index) => { root.onboarding-choose(index); }
+        import => { root.onboarding-import(); }
     }
 }
 

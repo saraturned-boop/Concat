@@ -70,6 +70,13 @@ export struct SettingsData {
     /// 6 Version, 7 Shortcuts
     tab: int,
     language: int,
+    /// The Database row on the General page: where the database the app
+    /// runs on lives, empty when there is none yet. A path, in the
+    /// technical face the other paths on the sheet wear.
+    database: string,
+    /// The Database row's second line: what the app makes, as the
+    /// first-run choice named it; empty when nothing was chosen yet.
+    database-content: string,
     /// what the log records: 0 errors only, 1 warnings, 2 normal, 3
     /// debug, 4 everything
     log-level: int,
@@ -680,6 +687,13 @@ export component SettingsDialog inherits Sheet {
     callback page-changed(index: int);
     /// Opens the folder this run's log is being written into.
     callback show-log();
+    /// The Database row's Import: a database that already exists, picked
+    /// from disk, becomes this app's own - the same verb the first-run
+    /// choice puts under its two kinds.
+    callback import-database();
+    /// The Database row's second verb: the folder the database in use
+    /// lives in, in the file manager.
+    callback reveal-database();
     callback language-changed(index: int);
     callback log-level-changed(index: int);
     /// The theme, chosen rather than flipped. A toggle in the strip could only
@@ -937,9 +951,67 @@ export component SettingsDialog inherits Sheet {
             if root.data.tab == 0: VerticalLayout {
                 padding-top: 10px;
 
+                // The database: where the app keeps what it remembers -
+                // the settings, the project list, the libraries - chosen at
+                // the launch screen and imported here. The whole of the
+                // row's work: the two facts of the one in use, and the
+                // import that makes another one this app's own.
                 DialogSection {
                     ruled: false;
                     first: true;
+                    title: I18n.t("settings.database");
+                    hint: I18n.t("settings.databaseHint");
+
+                    // The database in use, by the two facts a person asks
+                    // of it: where it lives, and what the app makes. A
+                    // path in the technical face the other paths on the
+                    // sheet wear; nothing chosen yet, and the row says so.
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: root.data.database != ""
+                                ? root.data.database
+                                : I18n.t("settings.databaseNone");
+                            color: root.data.database != "" ? Theme.fg : Theme.fg-muted;
+                            font-family: Theme.font-technical;
+                            font-size: Theme.fs-sm;
+                            wrap: word-wrap;
+                        }
+
+                        if root.data.database-content != "": Text {
+                            text: I18n.t1(
+                                "settings.makes",
+                                "\{root.data.database-content}",
+                            );
+                            color: Theme.fg-muted;
+                            font-size: Theme.fs-sm;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Button {
+                            label: I18n.t("database.importOne");
+                            glyph: Glyph.import;
+                            clicked => { root.import-database(); }
+                        }
+
+                        // The folder the database lives in, in the file
+                        // manager: the way a person checks what the row
+                        // says against what is actually there.
+                        if root.data.database != "": Button {
+                            label: I18n.t("settings.showTheFolder");
+                            glyph: Glyph.folder;
+                            ghost: true;
+                            clicked => { root.reveal-database(); }
+                        }
+                    }
+                }
+
+                DialogSection {
+                    ruled: false;
                     title: I18n.t("settings.language");
                     // Native names: whoever is stranded in a language they
                     // cannot read must still recognise their own in this list.

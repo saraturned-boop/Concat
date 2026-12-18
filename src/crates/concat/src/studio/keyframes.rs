@@ -1821,6 +1821,12 @@ impl Studio {
         set_changed(app.get_start(), self.start.data(), same_start, |data| {
             app.set_start(data)
         });
+        set_changed(
+            app.get_onboarding(),
+            self.start.onboarding.data(),
+            same_onboarding,
+            |data| app.set_onboarding(data),
+        );
         app.set_recents_total(self.recents.len() as i32);
         sync(
             &models.recents,

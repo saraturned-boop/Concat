@@ -73,6 +73,7 @@ mod chains;
 mod consolidate;
 #[cfg(test)]
 mod copy_tests;
+pub(crate) mod database;
 mod edit;
 mod gestures;
 mod inspector;
@@ -1059,6 +1060,11 @@ same_with_models! {
     same_relink: crate::ui::RelinkData => items;
     same_start: crate::ui::StartData => rate_options;
     same_captions: crate::ui::CaptionsSheetData => sources;
+}
+
+/// The onboarding overlay's data: no models in it, so equal is `==`.
+fn same_onboarding(a: &crate::ui::OnboardingData, b: &crate::ui::OnboardingData) -> bool {
+    a == b
 }
 
 /// Writes `next` through `set` unless it is `same` as what `held` shows: a
@@ -3037,7 +3043,18 @@ impl Studio {
         // The new-project sheet at the default folder for now; the folder
         // the last project went in takes its place once it is found to be
         // there, off this thread (see `start::offer_remembered_folder`).
-        let start = crate::panes::start::StartPane::default();
+        let mut start = crate::panes::start::StartPane::default();
+        // The first-run choice: asked while no content type is known - one
+        // the database in use holds, or one the settings remember while no
+        // database does. A portable build's folder is the database and
+        // says so through its settings, so the choice is asked there too.
+        start.onboarding.needed = concat_host::database::within(&host.dirs.config)
+            .and_then(|root| concat_host::database::content_of(&root))
+            .or(prefs
+                .content_type
+                .as_deref()
+                .and_then(concat_host::database::ContentType::from_name))
+            .is_none();
         crate::panes::start::offer_remembered_folder(&prefs, &start.location);
         let mut studio = Self {
             prefs,

@@ -32,7 +32,7 @@ use crate::keymap;
 use crate::panes::{Msg, server_edit};
 use crate::platform;
 use crate::prefs;
-use crate::studio::Studio;
+use crate::studio::{Studio, database::Imported, home_folder};
 use crate::ui::{ModelData, SettingsData, ShortcutData};
 
 /// Everything that can happen to the settings sheet.
@@ -44,6 +44,15 @@ pub enum SettingsMsg {
     Open,
     Close,
     PageChanged(i32),
+    /// The Database row's Import: a database that already exists, picked
+    /// from disk, becomes this app's own - the same verb the first-run
+    /// choice puts under its two kinds.
+    ImportDatabase,
+    /// The folder Import was answered with.
+    DatabaseImportChosen(std::path::PathBuf),
+    /// The Database row's second verb: the folder the database in use
+    /// lives in, in the file manager.
+    RevealDatabase,
     /// The Shortcuts page: a row asked to hold the next key it should
     /// be bound to. The sheet closing puts the listening down too — see
     /// `Close` — so no key anywhere binds something the page stopped
@@ -377,6 +386,53 @@ impl SettingsPane {
                 // without a press; the button looks again.
                 if index == VERSION_PAGE && !self.checked {
                     self.check_updates();
+                }
+            }
+            // The picker runs with the studio unborrowed and answers as a
+            // message of its own; see `host::after_dialog`.
+            SettingsMsg::ImportDatabase => {
+                let title = t("database.importOne");
+                crate::host::after_dialog(
+                    move || platform::pick_folder(&title, &home_folder("")),
+                    |studio, app, _, folder| {
+                        studio.handle(Msg::Settings(SettingsMsg::DatabaseImportChosen(folder)));
+                        // What the imported database's settings prefer -
+                        // its theme, its accent, its playhead - is what the
+                        // window wears now, the way a launch would have put
+                        // it on.
+                        crate::apply_remembered_look(app, &studio.prefs);
+                    },
+                );
+            }
+            SettingsMsg::DatabaseImportChosen(folder) => {
+                match studio.import_database(&folder) {
+                    Ok(Imported::InUse(root)) => {
+                        studio.notify(&tf("database.nowInUse", &[&root.to_string_lossy()]), false);
+                    }
+                    // The database in use was offered to itself: nothing
+                    // to do, nothing lost - and said, so the press is not
+                    // met with silence.
+                    Ok(Imported::Already(root)) => {
+                        log::info!(
+                            "settings: {} imported and already the one in use",
+                            root.display()
+                        );
+                        studio.notify(&t("database.alreadyTheOne"), false);
+                    }
+                    Err(said) => studio.notify(&said, true),
+                }
+                // The row shows the database that is in use now, and what
+                // it makes.
+                self.refresh(studio);
+            }
+            SettingsMsg::RevealDatabase => {
+                let at = studio.database_at();
+                if at.as_os_str().is_empty() {
+                    log::warn!("settings: no database to reveal; nothing opened");
+                    return;
+                }
+                if let Err(error) = platform::reveal(&at.to_string_lossy()) {
+                    studio.notify(&error, true);
                 }
             }
             SettingsMsg::ShortcutCapture(id) => self.capturing = Some(id),
@@ -1298,6 +1354,18 @@ impl SettingsPane {
             ))),
             capturing: self.capturing.clone().unwrap_or_default().into(),
             language: self.language as i32,
+            // The Database row: where the one in use lives, and what the
+            // app makes. The name of the kind is the first-run choice's
+            // own word for it, whatever language the interface is in.
+            database: studio.database_at().to_string_lossy().into(),
+            database_content: studio
+                .content_type()
+                .map(|content| match content {
+                    concat_host::database::ContentType::GreenScreen => t("onboarding.greenScreen"),
+                    concat_host::database::ContentType::Minecraft => t("onboarding.minecraftClips"),
+                })
+                .unwrap_or_default()
+                .into(),
             log_level: LOG_LEVELS
                 .iter()
                 .position(|level| *level == log::max_level())

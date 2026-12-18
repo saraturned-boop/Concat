@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use concat_host::database::{self, ContentType};
 use concat_host::projects;
 
 use crate::i18n::{t, tf};
@@ -14,7 +15,7 @@ use crate::platform;
 use crate::studio::{
     ASPECTS, RATES, SIZES, Studio, custom_frame, custom_rate, fps_of, frame_size, home_folder,
 };
-use crate::ui::StartData;
+use crate::ui::{OnboardingData, StartData};
 
 /// Everything that can happen to the launch screen's sheet.
 #[derive(Clone, Debug)]
@@ -64,6 +65,23 @@ pub enum StartMsg {
     /// Files or folders dropped on the launch screen: a project folder
     /// opens, and anything else starts a new project to go into.
     Dropped(Vec<PathBuf>),
+    /// The first-run choice, in the middle of the launch screen: the
+    /// button was pressed, and the two kinds of content come up.
+    OnboardingBegin,
+    /// One of the two kinds was picked: 0 the green-screen shorts, 1 the
+    /// Minecraft clips. Where the database goes is asked for next, and
+    /// the answer comes back as [`StartMsg::OnboardingFolderChosen`].
+    OnboardingChoose(i32),
+    /// The folder the database picker answered with, for the kind the
+    /// pane was last offered.
+    OnboardingFolderChosen(PathBuf),
+    /// Import a database that already exists - from another machine, or a
+    /// backup, or one this app lost sight of when its folder went away.
+    /// The picker is put up, and its answer comes back as
+    /// [`StartMsg::OnboardingImportChosen`].
+    OnboardingImport,
+    /// The folder Import was answered with.
+    OnboardingImportChosen(PathBuf),
 }
 
 /// The projects in the order they were last opened, newest first.
@@ -125,6 +143,57 @@ pub fn link(name: &str) -> Option<String> {
     })
 }
 
+/// The first-run choice, in the middle of the launch screen: what the
+/// app will make, and where its database lives. One overlay, two
+/// questions: the button that asks the first, the two cards that answer
+/// it, the folder the answer's database goes in - and the import verb
+/// under the cards, which is the way a database that already exists -
+/// from another machine, a backup, a folder this app lost sight of -
+/// becomes this app's own again.
+///
+/// [`Onboarding::needed`] is set once, in the studio's making: no content
+/// type known - one the database holds, or the settings remember while
+/// no database does - is the whole of "first run". Down again after the
+/// choice lands, wherever it landed: made, imported, or kept in the
+/// settings on a portable build.
+pub struct Onboarding {
+    /// The choice is asked: the overlay is up. Nothing else on the launch
+    /// screen can be reached under it - there is nothing there yet to
+    /// reach, which is why the choice is asked before anything else.
+    pub needed: bool,
+    /// The two cards are up: the button was pressed.
+    pub choosing: bool,
+    /// What the picker is out for, while it is up: the kind just picked,
+    /// waiting for the folder its database goes in.
+    pub content: Option<ContentType>,
+    /// Non-empty: the notice under the cards, as the fault was said in
+    /// the interface's language. A picker dismissed says nothing - it
+    /// changed nothing.
+    pub error: String,
+}
+
+impl Default for Onboarding {
+    fn default() -> Self {
+        Self {
+            needed: false,
+            choosing: false,
+            content: None,
+            error: String::new(),
+        }
+    }
+}
+
+impl Onboarding {
+    /// The overlay as Slint shows it.
+    pub fn data(&self) -> OnboardingData {
+        OnboardingData {
+            needed: self.needed,
+            choosing: self.choosing,
+            error: self.error.as_str().into(),
+        }
+    }
+}
+
 /// The sheet on the launch screen.
 pub struct StartPane {
     /// The sheet is up. Down again once the project it describes opens,
@@ -163,6 +232,8 @@ pub struct StartPane {
     /// sheet is about to make: imported into it once it opens, and let go
     /// if the sheet is put down instead.
     pub dropped: Vec<PathBuf>,
+    /// The first-run choice, in the middle of the screen; see [`Onboarding`].
+    pub onboarding: Onboarding,
 }
 
 impl Default for StartPane {
@@ -185,6 +256,7 @@ impl Default for StartPane {
             query: String::new(),
             sort: SORT_RECENT,
             dropped: Vec::new(),
+            onboarding: Onboarding::default(),
         }
     }
 }
@@ -401,7 +473,117 @@ impl StartPane {
                 }
             }
             StartMsg::Dropped(paths) => self.dropped_on(paths, studio),
+            StartMsg::OnboardingBegin => {
+                self.onboarding.choosing = true;
+                self.onboarding.error.clear();
+            }
+            StartMsg::OnboardingChoose(index) => {
+                self.onboarding_choose(index, studio);
+            }
+            // The folder the picker answered with, for the kind it went out
+            // for; anything else - a message from nowhere, the kind's own
+            // having moved on - is not acted on.
+            StartMsg::OnboardingFolderChosen(folder) => {
+                let Some(content) = self.onboarding.content else {
+                    log::warn!(
+                        "start: a database folder came back with nothing waiting for it; nothing was made"
+                    );
+                    return;
+                };
+                self.onboarding.content = None;
+                match studio.make_database(&folder, content) {
+                    Ok(root) => {
+                        studio.notify(&tf("database.madeAt", &[&root.to_string_lossy()]), false);
+                    }
+                    Err(error) => {
+                        log::error!(
+                            "database: making one in {} failed: {error}",
+                            folder.display()
+                        );
+                        self.onboarding.error = tf(
+                            "database.couldNotMake",
+                            &[&folder.to_string_lossy(), &error],
+                        );
+                    }
+                }
+            }
+            StartMsg::OnboardingImport => {
+                let title = t("database.importOne");
+                crate::host::after_dialog(
+                    move || platform::pick_folder(&title, &home_folder("")),
+                    |studio, app, _, folder| {
+                        studio.handle(crate::panes::Msg::Start(StartMsg::OnboardingImportChosen(
+                            folder,
+                        )));
+                        // What the imported database's settings prefer -
+                        // its theme, its accent, its playhead - is what the
+                        // window wears now, the way a launch would have put
+                        // it on.
+                        crate::apply_remembered_look(app, &studio.prefs);
+                    },
+                );
+            }
+            StartMsg::OnboardingImportChosen(folder) => {
+                match studio.import_database(&folder) {
+                    Ok(crate::studio::database::Imported::InUse(root)) => {
+                        studio.notify(&tf("database.nowInUse", &[&root.to_string_lossy()]), false);
+                    }
+                    // The database in use was offered to itself: nothing
+                    // to do, nothing lost, and the cards stay up only if
+                    // the choice is still to be made.
+                    Ok(crate::studio::database::Imported::Already(root)) => {
+                        log::info!(
+                            "database: {} was imported and is already the one in use",
+                            root.display()
+                        );
+                    }
+                    Err(said) => self.onboarding.error = said,
+                }
+            }
         }
+    }
+
+    /// One of the two kinds was picked. On a portable build the folder the
+    /// app runs from *is* the database, and the choice is kept in the
+    /// settings and that is the whole of it; anywhere else, the folder the
+    /// database goes in is asked for next, and the answer comes back as
+    /// [`StartMsg::OnboardingFolderChosen`].
+    fn onboarding_choose(&mut self, index: i32, studio: &mut Studio) {
+        let content = match index {
+            0 => ContentType::GreenScreen,
+            1 => ContentType::Minecraft,
+            other => {
+                log::warn!(
+                    "start: the launch screen offered content type {other}, of which there is none"
+                );
+                return;
+            }
+        };
+        if database::platform().is_none() {
+            log::info!(
+                "database: a portable folder is the database; the choice is kept in the settings"
+            );
+            self.onboarding.needed = false;
+            self.onboarding.choosing = false;
+            self.onboarding.content = None;
+            self.onboarding.error.clear();
+            studio.prefs.content_type = Some(content.as_str().to_owned());
+            studio.prefs.save(&studio.host.dirs);
+            return;
+        }
+        // Held while the picker is out, so the folder's answer knows what
+        // it was out for.
+        self.onboarding.content = Some(content);
+        self.onboarding.error.clear();
+        let title = t("database.chooseFolderTitle");
+        crate::host::after_dialog(
+            move || platform::pick_folder(&title, &home_folder("")),
+            |studio, _, _, folder| {
+                studio.handle(crate::panes::Msg::Start(StartMsg::OnboardingFolderChosen(
+                    folder,
+                )));
+            },
+        );
     }
 
     /// The name field as the person left it: only they edit it. Emptied,

@@ -174,6 +174,63 @@ pub fn report_startup_failure(error: &slint::PlatformError) {
     platform::report_startup_failure(&error);
 }
 
+/// The remembered look, put on the Theme global: the dark or the light,
+/// the accent, and the playhead, as the settings keep them. Run at launch,
+/// and again after a database is imported - what its settings prefer is
+/// what the window wears now.
+///
+/// The accent is remembered by name and the names live on the Theme
+/// global, so the index is looked up there rather than kept in Rust too.
+/// A remembered hex is a colour picked by hand, which is the slot past
+/// the names. The playhead is remembered the accent's way: an accent's
+/// name, worn as each palette has it, or a picked colour's hex. None
+/// remembered, or a name no longer on the list, is Lime, the palette's
+/// own.
+pub(crate) fn apply_remembered_look(app: &App, prefs: &prefs::Preferences) {
+    app.global::<Theme>().set_dark(prefs.dark.unwrap_or(true));
+    {
+        let theme = app.global::<Theme>();
+        let names = theme.get_accent_names();
+        let count = slint::Model::row_count(&names);
+        match prefs.custom_accent().and_then(format::parse_colour) {
+            Some(colour) => {
+                theme.set_accent_custom(colour);
+                theme.set_accent_choice(count as i32);
+            }
+            None => {
+                let index =
+                    prefs.accent_index(slint::Model::iter(&names).map(|name| name.to_string()));
+                theme.set_accent_choice(index as i32);
+            }
+        }
+    }
+    {
+        let theme = app.global::<Theme>();
+        let names = theme.get_accent_names();
+        let count = slint::Model::row_count(&names);
+        let remembered = prefs.playhead.as_deref().map(str::trim);
+        match remembered
+            .filter(|text| text.starts_with('#'))
+            .and_then(format::parse_colour)
+        {
+            Some(colour) => {
+                theme.set_playhead_custom(colour);
+                theme.set_playhead_choice(count as i32);
+            }
+            None => {
+                let index = remembered
+                    .and_then(|wanted| {
+                        slint::Model::iter(&names).position(|name| {
+                            prefs::Preferences::accent_id(&name) == wanted.to_lowercase()
+                        })
+                    })
+                    .unwrap_or(0);
+                theme.set_playhead_choice(index as i32);
+            }
+        }
+    }
+}
+
 /// Builds the window, binds it to the engine, and runs it until it closes.
 pub fn run() -> Result<(), slint::PlatformError> {
     run_with_project(None)
@@ -520,60 +577,11 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     if safe != SafeStart::Crashed {
         studio.sync_library();
     }
-    let dark = studio.prefs.dark.unwrap_or(true);
-    app.global::<Theme>().set_dark(dark);
+    // The remembered look, put on the Theme global.
+    apply_remembered_look(&app, &studio.prefs);
     motion_tiles::install(&app);
     // Windows puts a dialog's OK before its Cancel; macOS and Linux after.
     app.global::<Theme>().set_ok_first(cfg!(windows));
-    // The accent is remembered by name and the names live on the Theme
-    // global, so the index is looked up there rather than kept in Rust too.
-    // A remembered hex is a colour picked by hand, which is the slot past
-    // the names.
-    {
-        let theme = app.global::<Theme>();
-        let names = theme.get_accent_names();
-        let count = slint::Model::row_count(&names);
-        match studio.prefs.custom_accent().and_then(format::parse_colour) {
-            Some(colour) => {
-                theme.set_accent_custom(colour);
-                theme.set_accent_choice(count as i32);
-            }
-            None => {
-                let index = studio
-                    .prefs
-                    .accent_index(slint::Model::iter(&names).map(|name| name.to_string()));
-                theme.set_accent_choice(index as i32);
-            }
-        }
-    }
-    // The playhead is remembered the accent's way: an accent's name, worn
-    // as each palette has it, or a picked colour's hex. None remembered,
-    // or a name no longer on the list, is Lime, the palette's own.
-    {
-        let theme = app.global::<Theme>();
-        let names = theme.get_accent_names();
-        let count = slint::Model::row_count(&names);
-        let remembered = studio.prefs.playhead.as_deref().map(str::trim);
-        match remembered
-            .filter(|text| text.starts_with('#'))
-            .and_then(format::parse_colour)
-        {
-            Some(colour) => {
-                theme.set_playhead_custom(colour);
-                theme.set_playhead_choice(count as i32);
-            }
-            None => {
-                let index = remembered
-                    .and_then(|wanted| {
-                        slint::Model::iter(&names).position(|name| {
-                            prefs::Preferences::accent_id(&name) == wanted.to_lowercase()
-                        })
-                    })
-                    .unwrap_or(0);
-                theme.set_playhead_choice(index as i32);
-            }
-        }
-    }
     // The Scale row shows the remembered size, by its row: the size itself
     // went to the platform layer before the window was made, and is
     // applied once the window is up, where a size too big for the screen
@@ -1035,6 +1043,17 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     app.on_start_link(on_window!(|state, name: SharedString| {
         state.handle(Msg::Start(StartMsg::Link(name.to_string())));
+    }));
+
+    // ── the first-run choice ──
+    app.on_onboarding_begin(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::OnboardingBegin));
+    }));
+    app.on_onboarding_choose(on_window!(|state, index: i32| {
+        state.handle(Msg::Start(StartMsg::OnboardingChoose(index)));
+    }));
+    app.on_onboarding_import(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::OnboardingImport));
     }));
 
     // ── the workspace's arrangement ──
@@ -2631,6 +2650,15 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     });
     app.on_settings_show_log(on_window!(|state| {
         state.handle(Msg::Settings(SettingsMsg::ShowLog));
+    }));
+    // The Database row on the General page: the import that makes a
+    // database that already exists this app's own, and the folder the one
+    // in use lives in, in the file manager.
+    app.on_settings_import_database(on_window!(|state| {
+        state.handle(Msg::Settings(SettingsMsg::ImportDatabase));
+    }));
+    app.on_settings_reveal_database(on_window!(|state| {
+        state.handle(Msg::Settings(SettingsMsg::RevealDatabase));
     }));
     app.on_settings_language_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::LanguageChanged(index)));

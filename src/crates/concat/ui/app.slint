@@ -62,6 +62,7 @@ import { PaneKind, Panes } from "workspace/pane-switcher.slint";
 import {
     ChipOption,
     NewProjectDialog,
+    OnboardingData,
     RecentProjectData,
     StartData,
     StartScreen,
@@ -274,6 +275,10 @@ export component App inherits Window {
     // bound rather than during the window's own construction.
     in property <bool> on-start: true;
     in property <StartData> start;
+    /// The first-run choice on the launch screen: what the app will make,
+    /// and where its database lives; see `OnboardingData` and the studio's
+    /// database module.
+    in property <OnboardingData> onboarding;
     in property <[ChipOption]> start-aspects;
     in property <[ChipOption]> start-sizes;
     in property <[ChipOption]> start-rates;
@@ -310,6 +315,13 @@ export component App inherits Window {
     in property <int> recents-total;
     /// "0.2.7", for the launch screen's version line.
     in property <string> app-version;
+
+    // The first-run choice's three verbs, from the overlay over the middle
+    // of the launch screen: the button that asks, one of the two kinds
+    // taken, and the import of a database that already exists.
+    callback onboarding-begin();
+    callback onboarding-choose(index: int);
+    callback onboarding-import();
 
     // Title bar. The drag/maximize pair must be handled in main.rs — a window
     // cannot drag itself from inside the scene graph; the rest are seams like
@@ -399,6 +411,10 @@ export component App inherits Window {
     callback settings-closed();
     callback settings-page-changed(index: int);
     callback settings-show-log();
+    /// The Database row on Settings' General page: importing one that
+    /// already exists, and showing the one in use in the file manager.
+    callback settings-import-database();
+    callback settings-reveal-database();
     callback settings-language-changed(index: int);
     callback settings-log-level-changed(index: int);
     callback settings-theme-changed(dark: bool);
@@ -806,6 +822,7 @@ export component App inherits Window {
                 sort: root.start.sort;
                 busy: root.start.busy;
                 version: root.app-version;
+                onboarding: root.onboarding;
 
                 compose => { root.start-compose(); }
                 open => { root.start-open(); }
@@ -817,6 +834,9 @@ export component App inherits Window {
                 search-edited(query) => { root.start-search-edited(query); }
                 sort-changed(sort) => { root.start-sort-changed(sort); }
                 link(name) => { root.start-link(name); }
+                onboarding-begin => { root.onboarding-begin(); }
+                onboarding-choose(index) => { root.onboarding-choose(index); }
+                onboarding-import => { root.onboarding-import(); }
             }
 
             // Everything the workspace shows now reads the Editor global, so
@@ -1019,6 +1039,8 @@ export component App inherits Window {
         shortcut-reset(id) => { root.settings-shortcut-reset(id); }
         shortcut-reset-all => { root.settings-shortcut-reset-all(); }
         show-log => { root.settings-show-log(); }
+        import-database => { root.settings-import-database(); }
+        reveal-database => { root.settings-reveal-database(); }
         language-changed(index) => { root.settings-language-changed(index); }
         log-level-changed(index) => { root.settings-log-level-changed(index); }
         theme-changed(dark) => { root.settings-theme-changed(dark); }

@@ -21,6 +21,32 @@ import { Editor } from "../editor.slint";
 // by the button on the right. That distinction is the whole reason the row
 // reads at a glance.
 
+// One text overlay of the recipe, as the Production page draws it: on the
+// preview at its own place and size, and in its own row of the list with
+// the fields that tune it.
+export struct RecipeTextData {
+    /// The words, as typed.
+    content: string,
+    /// Down from the centre of the frame, in shares of the frame's height.
+    offset-y: float,
+    /// The cap height, in shares of the frame's height.
+    font-size: float,
+    /// The fill.
+    color: color,
+}
+
+// One effect of the catalogue on the Production page's shelf: a ticked
+// row, because an effect is a yes or a no in a recipe - the knobs it
+// carries belong to the project the recipe makes, not the recipe.
+export struct EffectChoiceData {
+    /// The package, as the recipe names it.
+    id: string,
+    /// The package, as the catalogue names it.
+    name: string,
+    /// Whether the recipe holds it.
+    on: bool,
+}
+
 export struct ModelData {
     id: string,
     name: string,
@@ -162,6 +188,37 @@ export struct SettingsData {
     /// is. A key pressed while this is set binds instead of dispatching,
     /// and Escape puts it back to "".
     capturing: string,
+    // ── the Production page ──────────────────────────────────
+    /// No kind of content was ever chosen: the page says so and offers
+    /// nothing, because a recipe is of a kind.
+    production-none: bool,
+    /// Why the recipe's file would not read, said on the page; empty
+    /// when it read.
+    production-error: string,
+    /// The frame the recipe draws its segments in, for the preview's
+    /// own note of its dimensions.
+    production-width: int,
+    production-height: int,
+    /// The picture's placement: 0 the fit, 1 the fill.
+    production-framing: int,
+    /// The background's own file name, or "" for the drawn default.
+    production-background: string,
+    /// 0 none, 1 a still, 2 a video.
+    production-background-kind: int,
+    /// The background still, as the preview draws it; empty when there
+    /// is none to draw.
+    production-background-art: image,
+    /// The music's own file name, or "" for none.
+    production-music: string,
+    /// The music's volume, 0 to 1.
+    production-music-volume: float,
+    /// The clip's own volume, 0 to 1.
+    production-clip-volume: float,
+    /// The text overlays, as the preview and the list both draw them.
+    production-texts: [RecipeTextData],
+    /// Every effect and filter the catalogue holds, with the recipe's
+    /// own held.
+    production-effects: [EffectChoiceData],
 }
 
 // Accuracy, as pips rather than a number: five little bars say "third of five"
@@ -668,6 +725,196 @@ component ShortcutRow inherits Rectangle {
     }
 }
 
+// ── the Production page's own pieces ─────────────────────────────────
+
+// The frame a recipe draws its segments in, drawn small: the person's
+// background over the drawn default, their words at their own places,
+// the dimensions said on the frame itself — the page's one picture of
+// what every segment of the kind will be, so nothing on it has to be
+// imagined.
+//
+// The drawn default is the point, not a placeholder: 1080 × 1920 said
+// on the frame, with the shape's own name under it, is the answer to
+// "what will my video look like" before anything is chosen, and what
+// the segments are made on when nothing is.
+component ProductionPreview inherits Rectangle {
+    /// The frame's own width and height, in pixels, said on the frame.
+    in property <int> frame-width;
+    in property <int> frame-height;
+    /// The background's still, when the preview can draw it.
+    in property <image> art;
+    /// The background's own file name, for the note when it is a video.
+    /// Not `background`: the frame it draws over is the Rectangle's own
+    /// property of that name, and the two must not be confused.
+    in property <string> background-name;
+    /// 0 the drawn default, 1 a still, 2 a video.
+    in property <int> kind;
+    /// The words, each at its own place and size.
+    in property <[RecipeTextData]> texts;
+
+    // The Shorts shape, drawn at an eighth: 120 × 213px for the frame
+    // the recipe carries. The words scale with it, so what the person
+    // reads on the preview is the share of the frame their words take.
+    width: 120px;
+    height: 213px;
+    border-radius: 9px;
+    clip: true;
+    background: Theme.field-active;
+
+    // The person's still, enlarged to cover, the way the sequence
+    // itself will draw it behind the clip.
+    if root.kind == 1: Image {
+        x: 0; y: 0;
+        width: parent.width;
+        height: parent.height;
+        source: root.art;
+        image-fit: ImageFit.cover;
+    }
+
+    // The drawn default frame — and the same drawing under a video's
+    // name, because a moving picture's frame is not a still a page can
+    // hold; its name and a film's mark say what will be behind.
+    if root.kind != 1: VerticalLayout {
+        padding: 9px;
+        alignment: center;
+        spacing: 4px;
+
+        Icon {
+            glyph: Glyph.film;
+            size: 22px;
+            tint: Theme.fg-muted;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: "\{root.frame-width} × \{root.frame-height}";
+            color: Theme.fg;
+            font-size: Theme.fs-sm;
+            font-family: Theme.font-technical;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: I18n.t("production.shortsShape");
+            color: Theme.fg-muted;
+            font-size: Theme.fs-prose;
+            horizontal-alignment: center;
+        }
+
+        // A video background is named on the frame it will be behind.
+        if root.kind == 2: Text {
+            horizontal-stretch: 1;
+            text: root.background-name;
+            color: Theme.fg-muted;
+            font-size: Theme.fs-prose;
+            font-family: Theme.font-technical;
+            overflow: elide;
+            horizontal-alignment: center;
+        }
+    }
+
+    // The words, each pinned as the timeline pins them: down from the
+    // centre by a share of the frame's height, at the cap height of a
+    // share of the same. Held inside the frame, the way the commands
+    // hold them.
+    for entry in root.texts: Text {
+        x: 5px;
+        width: parent.width - 10px;
+        y: Math.max(0px, Math.min(parent.height - self.preferred-height,
+            parent.height * (0.5 + entry.offset-y) - self.preferred-height / 2));
+        text: entry.content == "" ? I18n.t("production.yourWords") : entry.content;
+        color: entry.color;
+        font-size: Math.max(6px, parent.height * entry.font-size);
+        font-weight: Theme.weight-title;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+// A volume, as the Production page drags it: one thin track of what is
+// held, reported on every move. Saved by Rust on the same moves — the
+// drag is the setting, not a draft of it, which is how the page's every
+// control works.
+component VolumeSlider inherits Rectangle {
+    in property <float> value;
+    callback moved(volume: float);
+
+    height: 22px;
+    border-radius: 7px;
+    background: Theme.field;
+    clip: true;
+
+    // The part that is held.
+    Rectangle {
+        y: 0;
+        width: Math.max(12px, parent.width * Math.min(1.0, Math.max(0.0, root.value)));
+        height: parent.height;
+        background: Theme.field-active;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: ew-resize;
+
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.moved(held(self.mouse-x));
+            }
+        }
+        moved => {
+            root.moved(held(self.mouse-x));
+        }
+
+        function held(at: length) -> float {
+            return Math.min(1.0, Math.max(0.0, (at - 6px) / (root.width - 12px)));
+        }
+    }
+}
+
+// One effect of the catalogue, as a ticked row: the app's own way of
+// saying a choice that is taken — the pane switcher's check on the
+// page that is current. A row is a whole click target; the name and
+// the tick never move apart.
+component EffectRow inherits Rectangle {
+    in property <string> id;
+    in property <string> name;
+    in property <bool> on;
+    callback toggled(id: string);
+
+    height: 30px;
+    border-radius: 7px;
+    background: touch.has-hover || touch.pressed ? Theme.field : Colors.transparent;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 8px;
+
+        Text {
+            text: root.name;
+            color: root.on ? Theme.fg : Theme.fg-muted;
+            font-size: Theme.fs;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.on: VerticalLayout {
+            alignment: center;
+
+            Icon {
+                glyph: Glyph.check;
+                size: 12px;
+                tint: Theme.accent;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(root.id); }
+    }
+}
+
 export component SettingsDialog inherits Sheet {
     in property <SettingsData> data;
     in property <[ModelData]> transcribers;
@@ -750,6 +997,24 @@ export component SettingsDialog inherits Sheet {
     callback shortcut-capture(id: string);
     callback shortcut-reset(id: string);
     callback shortcut-reset-all();
+    // ── the Production page ──────────────────────────────────
+    // The recipe's every control, each one saved into the database the
+    // moment it is moved: the placement, the background, the words, the
+    // music, the effects, the volumes.
+    callback production-framing-changed(index: int);
+    callback production-background-pick();
+    callback production-background-clear();
+    callback production-music-pick();
+    callback production-music-clear();
+    callback production-music-volume-changed(volume: float);
+    callback production-clip-volume-changed(volume: float);
+    callback production-text-add();
+    callback production-text-edited(index: int, text: string);
+    callback production-text-moved(index: int, offset: float);
+    callback production-text-sized(index: int, size: float);
+    callback production-text-colored(index: int, colour: color);
+    callback production-text-removed(index: int);
+    callback production-effect-toggled(id: string);
     /// Focus handed back to the window's own scope, where the keymap
     /// listens: the capture field gives it up when its key has been
     /// heard, and the window answers with its own `keys.focus()`.
@@ -777,6 +1042,7 @@ export component SettingsDialog inherits Sheet {
     /// the same list.
     property <[{label: string, glyph: Glyph, page: int}]> page-list: [
         {label: I18n.t("settings.general"), glyph: Glyph.settings, page: 0},
+        {label: I18n.t("settings.production"), glyph: Glyph.film, page: 8},
         {label: I18n.t("settings.appearance"), glyph: Glyph.sun, page: 1},
         {label: I18n.t("settings.shortcuts"), glyph: Glyph.keyboard, page: 7},
         {label: I18n.t("common.transcriber"), glyph: Glyph.waveform, page: 2},
@@ -1200,6 +1466,347 @@ export component SettingsDialog inherits Sheet {
                     switched(on) => { root.gpu-changed(on); }
                 }
 
+            }
+
+            // ── the Production page: the recipe of the kind ───────────
+            // What is tuned here is applied, whole and automatically, to
+            // every video the app makes of the kind — the clips fetched
+            // from the internet for it included. Nothing here is about
+            // the clip: everything about the clip is a different page's
+            // work, and the audit that kept them apart is the recipe
+            // module's own docs.
+            if root.data.tab == 8: VerticalLayout {
+                padding-top: 10px;
+
+                // The choice never made: the page says so and offers
+                // nothing else, because a recipe is of a kind and there
+                // is none. The launch screen's first run is where the
+                // kind is said.
+                if root.data.production-none: DialogSection {
+                    ruled: false;
+                    first: true;
+                    title: I18n.t("settings.production");
+                    hint: I18n.t("production.nothingChosen");
+
+                    Text {
+                        text: I18n.t("production.nothingChosenNote");
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs-prose;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if !root.data.production-none: VerticalLayout {
+                    // The heading: what the page is, and what it is the
+                    // recipe of. A file that would not read says its
+                    // reason here, and the page holds the kind's default
+                    // until a save puts the file right.
+                    DialogSection {
+                        ruled: false;
+                        first: true;
+                        title: I18n.t("settings.production");
+                        hint: I18n.t("settings.productionHint");
+
+                        if root.data.production-error != "": Text {
+                            text: root.data.production-error;
+                            color: Theme.danger;
+                            font-size: Theme.fs-prose;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // The preview, beside the controls that shape it. The
+                    // preview is the whole page's own check: what it
+                    // shows is what every segment will be.
+                    HorizontalLayout {
+                        spacing: 18px;
+
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 8px;
+
+                            ProductionPreview {
+                                frame-width: root.data.production-width;
+                                frame-height: root.data.production-height;
+                                art: root.data.production-background-art;
+                                background-name: root.data.production-background;
+                                kind: root.data.production-background-kind;
+                                texts: root.data.production-texts;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 14px;
+
+                            // The picture: how the clip is placed in the
+                            // frame, what is behind it, and how loud it
+                            // plays.
+                            DialogSection {
+                                ruled: false;
+                                title: I18n.t("production.thePicture");
+                                hint: I18n.t("production.thePictureHint");
+                                choices: [
+                                    I18n.t("production.fit"),
+                                    I18n.t("production.fill"),
+                                ];
+                                choice: root.data.production-framing;
+                                chose(index) => { root.production-framing-changed(index); }
+
+                                // The background: the person's own still
+                                // or video behind the clip, or the drawn
+                                // default frame. The name is the file's,
+                                // in the technical face the sheet's
+                                // other paths wear.
+                                VerticalLayout {
+                                    spacing: 6px;
+
+                                    if root.data.production-background != "": Text {
+                                        text: root.data.production-background;
+                                        color: Theme.fg;
+                                        font-family: Theme.font-technical;
+                                        font-size: Theme.fs-sm;
+                                        overflow: elide;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        Button {
+                                            label: I18n.t("production.chooseBackground");
+                                            glyph: Glyph.image;
+                                            clicked => { root.production-background-pick(); }
+                                        }
+
+                                        // The way back to the drawn
+                                        // default: the frame with its
+                                        // dimensions on it.
+                                        if root.data.production-background != "": Button {
+                                            label: I18n.t("production.defaultFrame");
+                                            glyph: Glyph.close;
+                                            ghost: true;
+                                            clicked => { root.production-background-clear(); }
+                                        }
+                                    }
+                                }
+
+                                // How loud the clip itself plays.
+                                VerticalLayout {
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: I18n.t("production.clipVolume");
+                                        color: Theme.fg-muted;
+                                        font-size: Theme.fs-prose;
+                                    }
+
+                                    VolumeSlider {
+                                        value: root.data.production-clip-volume;
+                                        moved(volume) => {
+                                            root.production-clip-volume-changed(volume);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // The music: one track under every segment,
+                            // at the volume the slider holds.
+                            DialogSection {
+                                title: I18n.t("production.music");
+                                hint: I18n.t("production.musicHint");
+
+                                VerticalLayout {
+                                    spacing: 6px;
+
+                                    if root.data.production-music != "": Text {
+                                        text: root.data.production-music;
+                                        color: Theme.fg;
+                                        font-family: Theme.font-technical;
+                                        font-size: Theme.fs-sm;
+                                        overflow: elide;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        Button {
+                                            label: root.data.production-music == ""
+                                                ? I18n.t("production.chooseMusic")
+                                                : I18n.t("production.replaceMusic");
+                                            glyph: Glyph.music;
+                                            clicked => { root.production-music-pick(); }
+                                        }
+
+                                        if root.data.production-music != "": Button {
+                                            label: I18n.t("production.noMusic");
+                                            ghost: true;
+                                            clicked => { root.production-music-clear(); }
+                                        }
+                                    }
+
+                                    if root.data.production-music != "": VerticalLayout {
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: I18n.t("production.musicVolume");
+                                            color: Theme.fg-muted;
+                                            font-size: Theme.fs-prose;
+                                        }
+
+                                        VolumeSlider {
+                                            value: root.data.production-music-volume;
+                                            moved(volume) => {
+                                                root.production-music-volume-changed(volume);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // The words: one overlay per row, the whole length of
+                    // every segment. The preview is the list's own check.
+                    DialogSection {
+                        title: I18n.t("production.theWords");
+                        hint: I18n.t("production.theWordsHint");
+
+                        // The overlays, in the recipe's own order. One
+                        // row each: the words typed, the place and the
+                        // size dragged, the fill picked, the row removed.
+                        VerticalLayout {
+                            spacing: 10px;
+
+                            for entry[index] in root.data.production-texts: VerticalLayout {
+                                spacing: 6px;
+
+                                Field {
+                                    value: entry.content;
+                                    placeholder: I18n.t("production.yourWords");
+                                    edited(text) => {
+                                        root.production-text-edited(index, text);
+                                    }
+                                }
+
+                                // The place: down from the centre of the
+                                // frame, -1 at the top to 1 at the bottom.
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        width: 90px;
+                                        text: I18n.t("production.place");
+                                        color: Theme.fg-muted;
+                                        font-size: Theme.fs-prose;
+                                        vertical-alignment: center;
+                                    }
+
+                                    VolumeSlider {
+                                        // The same drag, over the frame's
+                                        // whole height: -1 is the top, 1
+                                        // the bottom, the centre the start.
+                                        value: (entry.offset-y + 1.0) / 2.0;
+                                        moved(place) => {
+                                            root.production-text-moved(index, place * 2.0 - 1.0);
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        width: 90px;
+                                        text: I18n.t("production.size");
+                                        color: Theme.fg-muted;
+                                        font-size: Theme.fs-prose;
+                                        vertical-alignment: center;
+                                    }
+
+                                    VolumeSlider {
+                                        // The cap height, 0.03 to 0.25 of
+                                        // the frame's height, the title
+                                        // size in the middle of it.
+                                        value: (entry.font-size - 0.03) / 0.22;
+                                        moved(held) => {
+                                            root.production-text-sized(
+                                                index,
+                                                0.03 + held * 0.22,
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // The fill, and the row's removal.
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    ColorPicker {
+                                        value: entry.color;
+                                        alpha: false;
+                                        changed(colour) => {
+                                            root.production-text-colored(index, colour);
+                                        }
+                                    }
+
+                                    IconButton {
+                                        glyph: Glyph.trash;
+                                        label: I18n.t("production.removeText");
+                                        clicked => {
+                                            root.production-text-removed(index);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Button {
+                                label: I18n.t("production.addText");
+                                glyph: Glyph.plus;
+                                ghost: true;
+                                clicked => { root.production-text-add(); }
+                            }
+                        }
+                    }
+
+                    // The effects: the whole catalogue's shelf of what a
+                    // recipe can carry, each at its package's own
+                    // defaults. The chroma key is the green-screen kind's
+                    // own default; the tick is the pane switcher's own.
+                    DialogSection {
+                        title: I18n.t("production.theEffects");
+                        hint: I18n.t("production.theEffectsHint");
+
+                        // The shelf: tall enough for five rows and its
+                        // own scroll under the rest of the page, which
+                        // scrolls as a whole.
+                        Rectangle {
+                            height: 172px;
+                            clip: true;
+                            border-radius: 8px;
+
+                            VerticalLayout {
+                                padding: 4px;
+
+                                Flickable {
+                                    height: parent.height;
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+
+                                        for entry in root.data.production-effects: EffectRow {
+                                            id: entry.id;
+                                            name: entry.name;
+                                            on: entry.on;
+                                            toggled(id) => {
+                                                root.production-effect-toggled(id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Read straight off the Theme global rather than through

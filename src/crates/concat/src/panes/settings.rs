@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_core::Halt;
+use concat_host::database::ContentType;
 use concat_host::models::SourcePreference;
+use concat_host::recipe::{AssetKind, Overlay, Recipe};
 use concat_host::updates::{self, Fixed, Installed, Release, Standing, Version};
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -33,7 +35,7 @@ use crate::panes::{Msg, server_edit};
 use crate::platform;
 use crate::prefs;
 use crate::studio::{Studio, database::Imported, home_folder};
-use crate::ui::{ModelData, SettingsData, ShortcutData};
+use crate::ui::{EffectChoiceData, ModelData, RecipeTextData, SettingsData, ShortcutData};
 
 /// Everything that can happen to the settings sheet.
 #[derive(Clone, Debug)]
@@ -53,6 +55,63 @@ pub enum SettingsMsg {
     /// The Database row's second verb: the folder the database in use
     /// lives in, in the file manager.
     RevealDatabase,
+    /// The Production page: the recipe of the kind the app makes, read
+    /// again - the first time the page is opened, and again after
+    /// anything outside the page could have changed it, an import of
+    /// a database being the one that does.
+    ProductionRefresh,
+    /// The picture's placement row: 0 the fit, 1 the fill.
+    ProductionFramingChanged(i32),
+    /// The background row's Choose: a picture or a video of the
+    /// person's own, picked from the disk, answered as
+    /// [`SettingsMsg::ProductionBackgroundChosen`].
+    ProductionBackgroundPick,
+    /// The file the background picker answered with.
+    ProductionBackgroundChosen(std::path::PathBuf),
+    /// The background row's second verb: back to the drawn default
+    /// frame, the one with the dimensions said on it.
+    ProductionBackgroundClear,
+    /// The music row's Choose: a sound file is picked, answered as
+    /// [`SettingsMsg::ProductionMusicChosen`].
+    ProductionMusicPick,
+    /// The file the music picker answered with.
+    ProductionMusicChosen(std::path::PathBuf),
+    /// The music row's second verb: no music in the segments.
+    ProductionMusicClear,
+    /// The music's volume, 0 to 1 of itself.
+    ProductionMusicVolumeChanged(f32),
+    /// The clip's own volume, 0 to 1 of itself.
+    ProductionClipVolumeChanged(f32),
+    /// The texts list's Add: a new overlay, waiting to be typed into.
+    ProductionTextAdd,
+    /// One overlay's words, as typed.
+    ProductionTextEdited {
+        index: i32,
+        text: String,
+    },
+    /// One overlay's place down from the centre, in shares of the
+    /// frame's height, as the page's slider moved it.
+    ProductionTextMoved {
+        index: i32,
+        offset: f32,
+    },
+    /// One overlay's size, as a share of the frame's height, as the
+    /// page's slider moved it.
+    ProductionTextSized {
+        index: i32,
+        size: f32,
+    },
+    /// One overlay's fill.
+    ProductionTextColored {
+        index: i32,
+        color: [u8; 4],
+    },
+    /// One overlay's Remove.
+    ProductionTextRemoved {
+        index: i32,
+    },
+    /// One effect of the catalogue, on in the recipe or off.
+    ProductionEffectToggled(String),
     /// The Shortcuts page: a row asked to hold the next key it should
     /// be bound to. The sheet closing puts the listening down too — see
     /// `Close` — so no key anywhere binds something the page stopped
@@ -164,6 +223,18 @@ const SERVER_PAGE: i32 = 4;
 /// The Shortcuts page's index, which the launch screen's Keyboard
 /// shortcuts card opens the sheet on.
 pub const SHORTCUTS_PAGE: i32 = 7;
+/// The Production page's index: the recipe of the kind the app makes,
+/// which the first-run choice's follow-up question opens the sheet on.
+pub const PRODUCTION_PAGE: i32 = 8;
+
+/// The extensions the background picker offers: the stills and the
+/// videos a segment can be made over. One family in the dialog, the
+/// probe deciding which one the file is.
+const PICTURE_AND_VIDEO: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "mp4", "webm", "mov", "mkv",
+];
+/// The extensions the music picker offers.
+const SOUND: &[&str] = &["mp3", "wav", "aac", "m4a", "ogg", "flac", "opus"];
 
 /// One downloadable model, as the settings sheet shows it.
 #[derive(Clone, Debug)]
@@ -231,6 +302,29 @@ fn model_sources(id: &str) -> Option<(String, Vec<String>)> {
         .or_else(|| concat_speech::Speech::model_sources(id))
 }
 
+/// The kind of content the app makes, as the interface names it: the
+/// first-run choice's own word for it, whatever language the interface
+/// is in. The Database row and the Production page both say it, so it
+/// is said once here.
+fn content_name(content: ContentType) -> String {
+    match content {
+        ContentType::GreenScreen => t("onboarding.greenScreen"),
+        ContentType::Minecraft => t("onboarding.minecraftClips"),
+    }
+    .to_owned()
+}
+
+/// The catalogue's effect and filter packages - the two kinds a recipe
+/// can place on a segment, a transition being of another shape - in the
+/// catalogue's own order. Asked of the catalogue itself, so the page's
+/// list and the app's own shelves can never disagree about what exists.
+fn production_catalogue() -> impl Iterator<Item = &'static concat_effects::catalogue::Package> {
+    use concat_effects::manifest::Kind;
+    concat_effects::Catalogue::builtin()
+        .of_kind(Kind::Effect)
+        .chain(concat_effects::Catalogue::builtin().of_kind(Kind::Filter))
+}
+
 /// A failed download, as the row under the model says it.
 fn failure_line(failure: &concat_host::models::Failure) -> String {
     use concat_host::models::Failure;
@@ -285,6 +379,34 @@ pub fn installed(models: &[ModelState]) -> Vec<&ModelState> {
     models.iter().filter(|model| model.installed).collect()
 }
 
+/// The Production page's own state: the recipe of the kind the app
+/// makes, as the page holds it and saves it into the database the
+/// moment it changes.
+///
+/// The recipe is re-read on the page's every opening rather than held
+/// from the launch, for the reason the Database row re-reads its own
+/// facts: an import mid-run brings another database with another
+/// recipe, and a page that kept the old one would be tuning a file the
+/// app no longer runs on. What the page changes it saves at once —
+/// there is no Apply to forget — which is the same promise the
+/// database itself makes: what the app remembers is on the disk from
+/// the moment the person says it.
+#[derive(Default)]
+pub struct ProductionPane {
+    /// The recipe as the page holds it: the person's file when it read,
+    /// the kind's default while it would not.
+    pub recipe: Recipe,
+    /// Why the recipe's file would not read, said on the page until a
+    /// save of what is held puts the file right; empty when it read.
+    pub error: String,
+    /// The background's own picture, as the preview draws it. Read once
+    /// when the background changes and kept, so the page's own
+    /// re-publications — every slider the person drags — do not read
+    /// the file again. Empty when the background is none, or a video
+    /// the preview names rather than draws.
+    pub background_art: slint::Image,
+}
+
 /// The settings sheet's state.
 #[derive(Default)]
 pub struct SettingsPane {
@@ -333,6 +455,8 @@ pub struct SettingsPane {
     install: Option<(f32, f32)>,
     /// The running switch's stop flag.
     install_cancel: Arc<AtomicBool>,
+    /// The Production page's own state; see [`ProductionPane`].
+    pub production: ProductionPane,
 }
 
 impl SettingsPane {
@@ -387,6 +511,13 @@ impl SettingsPane {
                 if index == VERSION_PAGE && !self.checked {
                     self.check_updates();
                 }
+                // The Production page reads the recipe on every opening,
+                // for the reason its own docs give: the recipe the app runs
+                // on can have changed under the page, and the page must
+                // never tune a file the app no longer runs on.
+                if index == PRODUCTION_PAGE {
+                    self.production_refresh(studio);
+                }
             }
             // The picker runs with the studio unborrowed and answers as a
             // message of its own; see `host::after_dialog`.
@@ -433,6 +564,156 @@ impl SettingsPane {
                 }
                 if let Err(error) = platform::reveal(&at.to_string_lossy()) {
                     studio.notify(&error, true);
+                }
+            }
+            // ── the Production page ──────────────────────────────────
+            // The page's own refresh: the recipe read again for the kind
+            // the app makes. The follow-up question on the launch screen
+            // and the page-list's own click both come here, because the
+            // recipe is read rather than held from the launch: an import
+            // mid-run brings another database's recipe with it, and the
+            // page must not go on showing the one before.
+            SettingsMsg::ProductionRefresh => self.production_refresh(studio),
+            SettingsMsg::ProductionFramingChanged(index) => {
+                if let Some(content) = studio.content_type() {
+                    self.production.recipe.fill = index == 1;
+                    self.production_save(studio, content);
+                }
+            }
+            // The picker runs with the studio unborrowed and answers as a
+            // message of its own; see `host::after_dialog`.
+            SettingsMsg::ProductionBackgroundPick => {
+                let title = t("production.chooseBackground");
+                crate::host::pick_files_then(
+                    title,
+                    Some((t("production.pictureAndVideo"), PICTURE_AND_VIDEO)),
+                    |studio, _, _, paths| {
+                        if let Some(path) = paths.into_iter().next() {
+                            studio.handle(Msg::Settings(SettingsMsg::ProductionBackgroundChosen(
+                                path,
+                            )));
+                        }
+                    },
+                );
+            }
+            SettingsMsg::ProductionBackgroundChosen(path) => {
+                if let Some(content) = studio.content_type() {
+                    self.production_background(studio, content, &path);
+                }
+            }
+            SettingsMsg::ProductionBackgroundClear => {
+                if let Some(content) = studio.content_type() {
+                    Recipe::drop_asset(&studio.host.dirs, content.as_str(), "background");
+                    self.production.recipe.background = None;
+                    self.production.background_art = slint::Image::default();
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionMusicPick => {
+                let title = t("production.chooseMusic");
+                crate::host::pick_files_then(
+                    title,
+                    Some((t("production.sound"), SOUND)),
+                    |studio, _, _, paths| {
+                        if let Some(path) = paths.into_iter().next() {
+                            studio.handle(Msg::Settings(SettingsMsg::ProductionMusicChosen(path)));
+                        }
+                    },
+                );
+            }
+            SettingsMsg::ProductionMusicChosen(path) => {
+                if let Some(content) = studio.content_type() {
+                    self.production_music(studio, content, &path);
+                }
+            }
+            SettingsMsg::ProductionMusicClear => {
+                if let Some(content) = studio.content_type() {
+                    Recipe::drop_asset(&studio.host.dirs, content.as_str(), "music");
+                    self.production.recipe.music = None;
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionMusicVolumeChanged(volume) => {
+                if let Some(content) = studio.content_type() {
+                    self.production.recipe.music_volume = volume as f64;
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionClipVolumeChanged(volume) => {
+                if let Some(content) = studio.content_type() {
+                    self.production.recipe.clip_volume = volume as f64;
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionTextAdd => {
+                if let Some(content) = studio.content_type() {
+                    self.production.recipe.texts.push(Overlay::default());
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionTextEdited { index, text } => {
+                if let Some(content) = studio.content_type() {
+                    if let Some(overlay) =
+                        self.production.recipe.texts.get_mut(index.max(0) as usize)
+                    {
+                        overlay.content = text;
+                    }
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionTextMoved { index, offset } => {
+                if let Some(content) = studio.content_type() {
+                    if let Some(overlay) =
+                        self.production.recipe.texts.get_mut(index.max(0) as usize)
+                    {
+                        overlay.offset_y = offset.clamp(-3.0, 3.0) as f64;
+                    }
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionTextSized { index, size } => {
+                if let Some(content) = studio.content_type() {
+                    if let Some(overlay) =
+                        self.production.recipe.texts.get_mut(index.max(0) as usize)
+                    {
+                        overlay.font_size = size.clamp(0.02, 0.3) as f64;
+                    }
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionTextColored { index, color } => {
+                if let Some(content) = studio.content_type() {
+                    if let Some(overlay) =
+                        self.production.recipe.texts.get_mut(index.max(0) as usize)
+                    {
+                        overlay.color = color;
+                    }
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionTextRemoved { index } => {
+                if let Some(content) = studio.content_type() {
+                    let at = index.max(0) as usize;
+                    if at < self.production.recipe.texts.len() {
+                        self.production.recipe.texts.remove(at);
+                    }
+                    self.production_save(studio, content);
+                }
+            }
+            SettingsMsg::ProductionEffectToggled(id) => {
+                if let Some(content) = studio.content_type() {
+                    if let Some(at) = self
+                        .production
+                        .recipe
+                        .effects
+                        .iter()
+                        .position(|held| held == &id)
+                    {
+                        self.production.recipe.effects.remove(at);
+                    } else {
+                        self.production.recipe.effects.push(id);
+                    }
+                    self.production_save(studio, content);
                 }
             }
             SettingsMsg::ShortcutCapture(id) => self.capturing = Some(id),
@@ -1128,6 +1409,174 @@ impl SettingsPane {
         }
     }
 
+    /// The Production page's recipe, read for the kind the app makes.
+    /// A recipe that would not read is the page's own notice and the
+    /// kind's default in hand: the page is still tunable, and the first
+    /// save of what it holds puts the file right behind it. No kind
+    /// chosen at all - the choice never made - is the page's own note,
+    /// because the recipe is of a kind and there is none.
+    fn production_refresh(&mut self, studio: &Studio) {
+        let Some(content) = studio.content_type() else {
+            self.production = ProductionPane::default();
+            return;
+        };
+        self.production.error.clear();
+        match Recipe::load(&studio.host.dirs, content.as_str()) {
+            Ok(recipe) => self.production.recipe = recipe,
+            Err(said) => {
+                log::warn!("settings: {said}; the production page holds the kind's default");
+                self.production.error = said;
+                self.production.recipe = Recipe::default_for(content);
+            }
+        }
+        self.production_read_art(studio, content);
+    }
+
+    /// The background's picture for the preview, read once here so the
+    /// page's own re-publications - every slider the person drags - do
+    /// not read the file again. A video background is named on the
+    /// preview rather than drawn: a moving picture's frame is not a
+    /// still a page can hold.
+    fn production_read_art(&mut self, studio: &Studio, content: ContentType) {
+        self.production.background_art = self
+            .production
+            .recipe
+            .background
+            .as_ref()
+            .filter(|asset| asset.kind == AssetKind::Image)
+            .and_then(|asset| {
+                crate::host::image_at(&Recipe::asset_path(
+                    &studio.host.dirs,
+                    content.as_str(),
+                    asset,
+                ))
+            })
+            .unwrap_or_default();
+    }
+
+    /// What the Production page changed, saved at once into the
+    /// database the app runs on - the whole of the page's promise that
+    /// there is nothing to forget. A save that would not take says so
+    /// and keeps what was held; the next change tries again, and the
+    /// person has lost nothing but the moment.
+    fn production_save(&mut self, studio: &mut Studio, content: ContentType) {
+        match self
+            .production
+            .recipe
+            .save(&studio.host.dirs, content.as_str())
+        {
+            Ok(()) => self.production.error.clear(),
+            Err(said) => {
+                log::warn!("settings: {said}; the recipe is held on the page, not on the disk");
+                self.production.error = said;
+            }
+        }
+    }
+
+    /// The background the picker answered with, kept into the recipe's
+    /// own folder and set as its background. The probe is the one that
+    /// says which the file is - a still behind everything, or a video
+    /// clip of its own under the subject - because a picker's filter is
+    /// a convenience and not a fact; a file that will not probe says so
+    /// and changes nothing, and the drawn default frame stays.
+    fn production_background(
+        &mut self,
+        studio: &mut Studio,
+        content: ContentType,
+        picked: &std::path::Path,
+    ) {
+        use concat_host::media::FileKind;
+        let kind = match concat_host::media::probe(&picked.to_string_lossy()) {
+            Ok(summary) => match summary.kind {
+                FileKind::Image => AssetKind::Image,
+                FileKind::Video => AssetKind::Video,
+                FileKind::Audio => {
+                    log::warn!(
+                        "production: {} is sound, not a background; nothing changed",
+                        picked.display()
+                    );
+                    studio.notify(&t("production.backgroundNotSound"), true);
+                    return;
+                }
+            },
+            Err(said) => {
+                log::warn!(
+                    "production: {} would not probe: {said}; nothing changed",
+                    picked.display()
+                );
+                studio.notify(
+                    &tf(
+                        "production.wouldNotRead",
+                        &[&picked.to_string_lossy(), &said],
+                    ),
+                    true,
+                );
+                return;
+            }
+        };
+        match Recipe::keep(
+            &studio.host.dirs,
+            content.as_str(),
+            "background",
+            picked,
+            kind,
+        ) {
+            Ok(asset) => {
+                self.production.recipe.background = Some(asset);
+                self.production_read_art(studio, content);
+                self.production_save(studio, content);
+            }
+            Err(said) => studio.notify(&said, true),
+        }
+    }
+
+    /// The music the picker answered with, kept and set the same way
+    /// the background is; the same probe, the same refuse-with-reason,
+    /// and the one difference that a file that is not sound at all is
+    /// the one refused.
+    fn production_music(
+        &mut self,
+        studio: &mut Studio,
+        content: ContentType,
+        picked: &std::path::Path,
+    ) {
+        use concat_host::media::FileKind;
+        let kind = match concat_host::media::probe(&picked.to_string_lossy()) {
+            Ok(summary) => match summary.kind {
+                FileKind::Audio => AssetKind::Audio,
+                FileKind::Image | FileKind::Video => {
+                    log::warn!(
+                        "production: {} is not sound; nothing changed",
+                        picked.display()
+                    );
+                    studio.notify(&t("production.musicNotSound"), true);
+                    return;
+                }
+            },
+            Err(said) => {
+                log::warn!(
+                    "production: {} would not probe: {said}; nothing changed",
+                    picked.display()
+                );
+                studio.notify(
+                    &tf(
+                        "production.wouldNotRead",
+                        &[&picked.to_string_lossy(), &said],
+                    ),
+                    true,
+                );
+                return;
+            }
+        };
+        match Recipe::keep(&studio.host.dirs, content.as_str(), "music", picked, kind) {
+            Ok(asset) => {
+                self.production.recipe.music = Some(asset);
+                self.production_save(studio, content);
+            }
+            Err(said) => studio.notify(&said, true),
+        }
+    }
+
     /// The two model lists, from what is on disk. A download in flight
     /// keeps its progress across the rebuild.
     fn refresh(&mut self, studio: &mut Studio) {
@@ -1360,12 +1809,87 @@ impl SettingsPane {
             database: studio.database_at().to_string_lossy().into(),
             database_content: studio
                 .content_type()
-                .map(|content| match content {
-                    concat_host::database::ContentType::GreenScreen => t("onboarding.greenScreen"),
-                    concat_host::database::ContentType::Minecraft => t("onboarding.minecraftClips"),
-                })
+                .map(content_name)
                 .unwrap_or_default()
                 .into(),
+            // ── the Production page ──────────────────────────────────
+            // The recipe of the kind the app makes, as the page shows it:
+            // every overlay in place, the background's own name or the
+            // drawn default, the music, and the catalogue's every effect
+            // and filter with the recipe's own held. The list is built on
+            // every publication because the recipe is the person's to
+            // change out from under any of it, and it is small: a name and
+            // a tick each.
+            production_none: studio.content_type().is_none(),
+            production_error: self.production.error.as_str().into(),
+            production_width: self.production.recipe.width as i32,
+            production_height: self.production.recipe.height as i32,
+            production_framing: if self.production.recipe.fill { 1 } else { 0 },
+            production_background: self
+                .production
+                .recipe
+                .background
+                .as_ref()
+                .map(|asset| asset.name.as_str())
+                .unwrap_or_default()
+                .into(),
+            production_background_kind: match self
+                .production
+                .recipe
+                .background
+                .as_ref()
+                .map(|asset| asset.kind)
+            {
+                Some(AssetKind::Image) => 1,
+                Some(AssetKind::Video) => 2,
+                Some(AssetKind::Audio) | None => 0,
+            },
+            production_background_art: self.production.background_art.clone(),
+            production_music: self
+                .production
+                .recipe
+                .music
+                .as_ref()
+                .map(|asset| asset.name.as_str())
+                .unwrap_or_default()
+                .into(),
+            production_music_volume: self.production.recipe.music_volume as f32,
+            production_clip_volume: self.production.recipe.clip_volume as f32,
+            production_texts: ModelRc::from(Rc::new(VecModel::from(
+                self.production
+                    .recipe
+                    .texts
+                    .iter()
+                    .map(|overlay| RecipeTextData {
+                        content: overlay.content.as_str().into(),
+                        offset_y: overlay.offset_y as f32,
+                        font_size: overlay.font_size as f32,
+                        color: slint::Color::from_argb_u8(
+                            overlay.color[3],
+                            overlay.color[0],
+                            overlay.color[1],
+                            overlay.color[2],
+                        ),
+                    })
+                    .collect::<Vec<_>>(),
+            ))),
+            production_effects: ModelRc::from(Rc::new(VecModel::from(
+                production_catalogue()
+                    .map(|package| {
+                        let meta = &package.manifest.effect;
+                        EffectChoiceData {
+                            id: meta.id.as_str().into(),
+                            name: meta.name.as_str().into(),
+                            on: self
+                                .production
+                                .recipe
+                                .effects
+                                .iter()
+                                .any(|held| held == &meta.id),
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ))),
             log_level: LOG_LEVELS
                 .iter()
                 .position(|level| *level == log::max_level())

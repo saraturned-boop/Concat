@@ -20,6 +20,7 @@
 //! and cancels through flags, and the caller decides which thread it runs on.
 
 pub mod account;
+pub mod automate;
 pub mod awake;
 pub mod brush;
 pub mod capcut;
@@ -55,6 +56,7 @@ pub mod preview;
 mod project_save_tests;
 pub mod projects;
 pub mod proxy;
+pub mod recipe;
 pub mod record;
 pub mod reverse;
 mod route;

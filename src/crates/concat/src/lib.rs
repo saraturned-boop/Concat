@@ -1055,6 +1055,15 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.on_onboarding_import(on_window!(|state| {
         state.handle(Msg::Start(StartMsg::OnboardingImport));
     }));
+    // The follow-up's two answers. Tune opens the settings on their
+    // Production page - the recipe of the kind just chosen - and the
+    // overlay's own closing is the pane's, which knows the state.
+    app.on_onboarding_tune(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::OnboardingTune));
+    }));
+    app.on_onboarding_default(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::OnboardingDefault));
+    }));
 
     // ── the workspace's arrangement ──
     editor.on_workspace_resized(on_dock!(|state, width: f32, height: f32| {
@@ -2659,6 +2668,72 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     }));
     app.on_settings_reveal_database(on_window!(|state| {
         state.handle(Msg::Settings(SettingsMsg::RevealDatabase));
+    }));
+    // ── the Production page: the recipe of the kind the app makes ──
+    // Every control of it is one message and one save; the colour of a
+    // text overlay is the one that arrives as a colour rather than as
+    // bytes, and is turned into the bytes the recipe keeps here.
+    app.on_settings_production_framing_changed(on_window!(|state, index: i32| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionFramingChanged(index)));
+    }));
+    app.on_settings_production_background_pick(on_window!(|state| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionBackgroundPick));
+    }));
+    app.on_settings_production_background_clear(on_window!(|state| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionBackgroundClear));
+    }));
+    app.on_settings_production_music_pick(on_window!(|state| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionMusicPick));
+    }));
+    app.on_settings_production_music_clear(on_window!(|state| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionMusicClear));
+    }));
+    app.on_settings_production_music_volume_changed(on_window!(|state, volume: f32| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionMusicVolumeChanged(
+            volume,
+        )));
+    }));
+    app.on_settings_production_clip_volume_changed(on_window!(|state, volume: f32| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionClipVolumeChanged(
+            volume,
+        )));
+    }));
+    app.on_settings_production_text_add(on_window!(|state| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionTextAdd));
+    }));
+    app.on_settings_production_text_edited(on_window!(|state, index: i32, text: SharedString| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionTextEdited {
+            index,
+            text: text.to_string(),
+        }));
+    }));
+    app.on_settings_production_text_moved(on_window!(|state, index: i32, offset: f32| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionTextMoved {
+            index,
+            offset,
+        }));
+    }));
+    app.on_settings_production_text_sized(on_window!(|state, index: i32, size: f32| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionTextSized {
+            index,
+            size,
+        }));
+    }));
+    app.on_settings_production_text_colored(on_window!(
+        |state, index: i32, colour: slint::Color| {
+            state.handle(Msg::Settings(SettingsMsg::ProductionTextColored {
+                index,
+                color: [colour.red(), colour.green(), colour.blue(), colour.alpha()],
+            }));
+        }
+    ));
+    app.on_settings_production_text_removed(on_window!(|state, index: i32| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionTextRemoved { index }));
+    }));
+    app.on_settings_production_effect_toggled(on_window!(|state, id: SharedString| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionEffectToggled(
+            id.to_string(),
+        )));
     }));
     app.on_settings_language_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::LanguageChanged(index)));

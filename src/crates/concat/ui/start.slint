@@ -163,6 +163,12 @@ export struct OnboardingData {
     /// Down again - with `needed` - once the choice has landed, wherever
     /// it landed.
     choosing: bool,
+    /// The choice has landed, and the follow-up is asked: every segment
+    /// of the kind that was just chosen can be tuned now, or the
+    /// defaults are taken as they stand. The question belongs to the
+    /// moment of the choice - it is the choice's own "and then?" - so
+    /// it is asked here once, not held for another visit.
+    tuning: bool,
     /// Non-empty: the notice under the cards, saying why what was picked
     /// did not take. A picker dismissed says nothing - it changed
     /// nothing.
@@ -2299,6 +2305,12 @@ component Onboarding inherits Rectangle {
     callback choose(index: int);
     /// Import a database that already exists.
     callback import();
+    /// The follow-up's Tune: every segment of the kind just chosen can
+    /// be tuned now, on the settings' Production page.
+    callback tune();
+    /// The follow-up's other answer: the defaults are taken as they
+    /// stand, and the first run is done.
+    callback default();
 
     background: Theme.overlay;
 
@@ -2506,6 +2518,97 @@ component Onboarding inherits Rectangle {
                     }
                 }
             }
+
+            // ── the follow-up: tune each segment, or the defaults ──
+            // The choice's own "and then?": the kind is chosen and its
+            // database made, and every segment that will be made of the
+            // kind can be tuned now - the recipe, on the settings'
+            // Production page - or the defaults can be taken as they
+            // stand. The same verb, the same two answers, on the same
+            // card the choice was made on: one motion, not a new one.
+            if root.data.tuning: VerticalLayout {
+                spacing: 20px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: I18n.t("onboarding.tuneTitle");
+                    color: Theme.fg;
+                    font-size: 21px;
+                    font-weight: Theme.weight-title;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: I18n.t("onboarding.tuneNote");
+                    color: Theme.fg-muted;
+                    font-size: Theme.fs;
+                    wrap: word-wrap;
+                }
+
+                // Tune: the one filled verb, as the ask button was - the
+                // page's ink rather than the accent, the choice of the
+                // app rather than a highlight of it.
+                tune := Pressable {
+                    label: I18n.t("onboarding.tuneEachSegment");
+                    height: 56px;
+                    radius: 14px;
+                    property <color> ink: Theme.launch-page;
+                    background: tune.down
+                        ? Theme.fg.with-alpha(0.82)
+                        : tune.lit
+                            ? Theme.fg.with-alpha(0.9)
+                            : Theme.fg;
+
+                    animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Text {
+                            text: I18n.t("onboarding.tuneEachSegment");
+                            color: tune.ink;
+                            font-size: Theme.fs-xl;
+                            font-weight: Theme.weight-title;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    clicked => { root.tune(); }
+                }
+
+                // The defaults, as they stand: the quiet way out, the
+                // import button's own look.
+                HorizontalLayout {
+                    alignment: center;
+
+                    fine := Pressable {
+                        label: I18n.t("onboarding.defaultsFine");
+                        height: 38px;
+                        radius: 10px;
+                        background: fine.lit || fine.down
+                            ? Theme.launch-raised
+                            : Colors.transparent;
+
+                        animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            padding-left: 14px;
+                            padding-right: 14px;
+
+                            Text {
+                                text: I18n.t("onboarding.defaultsFine");
+                                color: fine.lit ? Theme.fg : Theme.fg-muted;
+                                font-size: Theme.fs-lg;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        clicked => { root.default(); }
+                    }
+                }
+            }
         }
     }
 }
@@ -2553,6 +2656,11 @@ export component StartScreen inherits Rectangle {
     callback onboarding-begin();
     callback onboarding-choose(index: int);
     callback onboarding-import();
+    /// The follow-up's two answers, asked once the choice has landed:
+    /// tune every segment on the Production page, or take the defaults
+    /// as they stand.
+    callback onboarding-tune();
+    callback onboarding-default();
 
     property <bool> narrow: root.width < 680px;
 
@@ -2610,6 +2718,8 @@ export component StartScreen inherits Rectangle {
         begin => { root.onboarding-begin(); }
         choose(index) => { root.onboarding-choose(index); }
         import => { root.onboarding-import(); }
+        tune => { root.onboarding-tune(); }
+        default => { root.onboarding-default(); }
     }
 }
 

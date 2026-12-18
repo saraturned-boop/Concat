@@ -322,6 +322,10 @@ export component App inherits Window {
     callback onboarding-begin();
     callback onboarding-choose(index: int);
     callback onboarding-import();
+    /// The follow-up's two answers, once the choice has landed: tune
+    /// every segment on the Production page, or take the defaults.
+    callback onboarding-tune();
+    callback onboarding-default();
 
     // Title bar. The drag/maximize pair must be handled in main.rs — a window
     // cannot drag itself from inside the scene graph; the rest are seams like
@@ -415,6 +419,21 @@ export component App inherits Window {
     /// already exists, and showing the one in use in the file manager.
     callback settings-import-database();
     callback settings-reveal-database();
+    // ── the Production page: the recipe of the kind the app makes ──
+    callback settings-production-framing-changed(index: int);
+    callback settings-production-background-pick();
+    callback settings-production-background-clear();
+    callback settings-production-music-pick();
+    callback settings-production-music-clear();
+    callback settings-production-music-volume-changed(volume: float);
+    callback settings-production-clip-volume-changed(volume: float);
+    callback settings-production-text-add();
+    callback settings-production-text-edited(index: int, text: string);
+    callback settings-production-text-moved(index: int, offset: float);
+    callback settings-production-text-sized(index: int, size: float);
+    callback settings-production-text-colored(index: int, colour: color);
+    callback settings-production-text-removed(index: int);
+    callback settings-production-effect-toggled(id: string);
     callback settings-language-changed(index: int);
     callback settings-log-level-changed(index: int);
     callback settings-theme-changed(dark: bool);
@@ -837,6 +856,8 @@ export component App inherits Window {
                 onboarding-begin => { root.onboarding-begin(); }
                 onboarding-choose(index) => { root.onboarding-choose(index); }
                 onboarding-import => { root.onboarding-import(); }
+                onboarding-tune => { root.onboarding-tune(); }
+                onboarding-default => { root.onboarding-default(); }
             }
 
             // Everything the workspace shows now reads the Editor global, so
@@ -1041,6 +1062,34 @@ export component App inherits Window {
         show-log => { root.settings-show-log(); }
         import-database => { root.settings-import-database(); }
         reveal-database => { root.settings-reveal-database(); }
+        production-framing-changed(index) => {
+            root.settings-production-framing-changed(index);
+        }
+        production-background-pick => { root.settings-production-background-pick(); }
+        production-background-clear => { root.settings-production-background-clear(); }
+        production-music-pick => { root.settings-production-music-pick(); }
+        production-music-clear => { root.settings-production-music-clear(); }
+        production-music-volume-changed(volume) => {
+            root.settings-production-music-volume-changed(volume);
+        }
+        production-clip-volume-changed(volume) => {
+            root.settings-production-clip-volume-changed(volume);
+        }
+        production-text-add => { root.settings-production-text-add(); }
+        production-text-edited(index, text) => {
+            root.settings-production-text-edited(index, text);
+        }
+        production-text-moved(index, offset) => {
+            root.settings-production-text-moved(index, offset);
+        }
+        production-text-sized(index, size) => {
+            root.settings-production-text-sized(index, size);
+        }
+        production-text-colored(index, colour) => {
+            root.settings-production-text-colored(index, colour);
+        }
+        production-text-removed(index) => { root.settings-production-text-removed(index); }
+        production-effect-toggled(id) => { root.settings-production-effect-toggled(id); }
         language-changed(index) => { root.settings-language-changed(index); }
         log-level-changed(index) => { root.settings-log-level-changed(index); }
         theme-changed(dark) => { root.settings-theme-changed(dark); }

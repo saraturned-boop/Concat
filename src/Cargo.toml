@@ -166,6 +166,14 @@ opt-level = 2
 [profile.dev]
 incremental = false
 
+# The window's own crate, checked with line tables only: its Slint output
+# is one enormous module, and the full debug info of it is what a check of
+# the crate cannot hold in a small machine's memory. Line tables keep a
+# backtrace's line numbers; the variables' detail is what goes. The
+# `quick` and `app` profiles a person runs are untouched by this.
+[profile.dev.package.concat]
+debug = "line-tables-only"
+
 [profile.test]
 incremental = false
 

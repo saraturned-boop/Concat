@@ -82,6 +82,13 @@ pub enum StartMsg {
     OnboardingImport,
     /// The folder Import was answered with.
     OnboardingImportChosen(PathBuf),
+    /// The follow-up's Tune: every segment of the kind just chosen is
+    /// tuned now, on the settings' Production page - the overlay comes
+    /// down and the settings open on that page.
+    OnboardingTune,
+    /// The follow-up's other answer: the defaults are taken as they
+    /// stand, and the first run is done.
+    OnboardingDefault,
 }
 
 /// The projects in the order they were last opened, newest first.
@@ -163,6 +170,13 @@ pub struct Onboarding {
     pub needed: bool,
     /// The two cards are up: the button was pressed.
     pub choosing: bool,
+    /// The choice has landed - made, or kept in the settings on a
+    /// portable build - and the follow-up is asked on the same card:
+    /// tune every segment now, or take the defaults. Asked in the
+    /// moment of the choice and not held for another visit, because
+    /// the Production page it opens is reachable from the settings
+    /// column any day after.
+    pub tuning: bool,
     /// What the picker is out for, while it is up: the kind just picked,
     /// waiting for the folder its database goes in.
     pub content: Option<ContentType>,
@@ -177,6 +191,7 @@ impl Default for Onboarding {
         Self {
             needed: false,
             choosing: false,
+            tuning: false,
             content: None,
             error: String::new(),
         }
@@ -189,6 +204,7 @@ impl Onboarding {
         OnboardingData {
             needed: self.needed,
             choosing: self.choosing,
+            tuning: self.tuning,
             error: self.error.as_str().into(),
         }
     }
@@ -494,6 +510,13 @@ impl StartPane {
                 match studio.make_database(&folder, content) {
                     Ok(root) => {
                         studio.notify(&tf("database.madeAt", &[&root.to_string_lossy()]), false);
+                        // The choice has landed, and its own "and then?"
+                        // is asked on the same card: tune every segment
+                        // now, or take the defaults. The overlay stays
+                        // up - `needed` stays true - with the question
+                        // it is holding turned to the follow-up.
+                        self.onboarding.choosing = false;
+                        self.onboarding.tuning = true;
                     }
                     Err(error) => {
                         log::error!(
@@ -540,6 +563,24 @@ impl StartPane {
                     Err(said) => self.onboarding.error = said,
                 }
             }
+            // The follow-up's Tune: the overlay comes down and the
+            // settings open on their Production page - the recipe of the
+            // kind just chosen, the page every segment of it is tuned
+            // on. The same pair of messages the launch screen's Keyboard
+            // shortcuts card sends, because it is the same opening of
+            // the same sheet on its own page.
+            StartMsg::OnboardingTune => {
+                self.onboarding = Default::default();
+                use crate::panes::settings::{PRODUCTION_PAGE, SettingsMsg};
+                studio.handle(crate::panes::Msg::Settings(SettingsMsg::Open));
+                studio.handle(crate::panes::Msg::Settings(SettingsMsg::PageChanged(
+                    PRODUCTION_PAGE,
+                )));
+            }
+            // The defaults, taken as they stand: the first run is done.
+            StartMsg::OnboardingDefault => {
+                self.onboarding = Default::default();
+            }
         }
     }
 
@@ -563,12 +604,15 @@ impl StartPane {
             log::info!(
                 "database: a portable folder is the database; the choice is kept in the settings"
             );
-            self.onboarding.needed = false;
             self.onboarding.choosing = false;
             self.onboarding.content = None;
             self.onboarding.error.clear();
             studio.prefs.content_type = Some(content.as_str().to_owned());
             studio.prefs.save(&studio.host.dirs);
+            // The follow-up on the same card, as anywhere else the
+            // choice lands: tune every segment now, or take the
+            // defaults.
+            self.onboarding.tuning = true;
             return;
         }
         // Held while the picker is out, so the folder's answer knows what

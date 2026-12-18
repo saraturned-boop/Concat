@@ -1,21 +1,22 @@
-# AGENTS.md — Concat: context every AI agent must read before touching anything
+# AGENTS.md — VidPilot: context every AI agent must read before touching anything
 
 > **Binding for every AI agent (Claude, GPT, Gemini, Copilot, Cursor, Codex, or any other): read this whole file before planning any change.**
 > **هذا الملف ملزم لكل وكيل ذكاء اصطناعي قبل أي تعديل. النسخة العربية الكاملة في القسم الأخير من هذا الملف.**
 
 ## 1. Repository identity
 
-- This is **`saraturned-boop/Concat`**, the owner's working fork of **`jub0t/Concat`** (https://github.com/jub0t/Concat). Push all work here (origin), never to upstream.
-- Concat is a free, open-source (AGPL-3.0-or-later), local-first, cross-platform video editor. **One Rust engine, two apps:**
+- This repository, **`saraturned-boop/Concat`**, is **VidPilot**: the owner's own product — an automated studio for shorts and long-form video — built on **`jub0t/Concat`** (https://github.com/jub0t/Concat), the open-source video editor whose engine it runs. Push all work here (origin), never to upstream.
+- VidPilot is free, open-source (AGPL-3.0-or-later), local-first and cross-platform. **One Rust engine, two apps:**
   - **Windows / macOS / Linux**: Slint UI, in crate `src/crates/concat`.
   - **Android**: Kotlin + Jetpack Compose under `android-native/`, running the *same* engine through a UniFFI bridge (crate `src/crates/concat-mobile`). The Android app edits only through the editor's JSON API (`concat-api`).
+- The product ships under its own name and mark — **VidPilot** (`assets/brand/vidpilot-mark.svg`, `TRADEMARK.md`); the Concat name and logo belong to the upstream project and are not ours to use.
 - Everything runs on-device and offline; the user's footage never leaves their disk. **Never break this** (see R3).
 - The editor is already drivable by agents and scripts: a built-in **MCP server** (`concat --mcp`, `docs/MCP.md`), a JSON-RPC API (Settings > Automation / `concat-cli serve`), and a CLI (`concat-cli probe|render|api|serve`).
 - **The single most common mistake: the Cargo workspace root is `src/`, not the repo root.** Every `cargo` command must run from `src/`.
 
 ## 2. The owner's vision — what all work serves
 
-The owner is turning Concat into a professional, automated content-creation studio:
+**VidPilot is the professional, automated content-creation studio.** The vision every change serves:
 
 1. Produce **all types and formats of short-form video (Shorts, Reels, TikTok) and long-form video**, at professional quality.
 2. **One click**: a single button that produces a finished, publish-ready video automatically (analyze, pick the best moments, cut, caption, style, export).
@@ -41,7 +42,7 @@ Much of the machinery for this vision **already exists** (see section 6). The wo
 
 - **First action for any feature request: search the codebase.** The feature very likely already exists — this is a full professional video editor.
 - Read section 6 below (the inventory), `src/README.md`, `docs/MCP.md`, then `grep`/`ripgrep` the `src/crates/` and `android-native/` trees before writing any code.
-- Example from the owner: "make the program cut clips automatically." Concat already has: frame-accurate multi-track cutting (split/trim/ripple/magnetic timeline), **and** automated analysis in `concat-footage` (moments = auto-found highlights, people = face tracking, reframe, beats, pauses and filler removal, transcript editing). The correct behaviour is to *find and extend* that system, never to create a parallel "auto-cut" from scratch.
+- Example from the owner: "make the program cut clips automatically." The engine already has: frame-accurate multi-track cutting (split/trim/ripple/magnetic timeline), **and** automated analysis in `concat-footage` (moments = auto-found highlights, people = face tracking, reframe, beats, pauses and filler removal, transcript editing). The correct behaviour is to *find and extend* that system, never to create a parallel "auto-cut" from scratch.
 - Report the audit result before implementing: "exists: yes/no, where, what exactly is missing."
 - If a feature exists but lacks something, extend it. Do not duplicate it.
 
@@ -56,12 +57,13 @@ Much of the machinery for this vision **already exists** (see section 6). The wo
 - No new dependencies without the owner's explicit approval. Follow the codebase conventions: time is exact `Rational` (never `f64`), arena handles (not pointers), threads (not async), shallow generics, logging through the `log` facade (never stdout/stderr), and an SPDX header on every new source file (section 10).
 - Run the checks in section 8 before reporting anything. A change that fails fmt/clippy/tests is not a change, it is a problem.
 
-### R4 — Push EVERY change to GitHub, immediately
+### R4 — Push EVERY change to GitHub's `main` branch, immediately and always
 
-- **Every change, no matter how small, must reach GitHub (`origin` = `saraturned-boop/Concat`) as soon as it is finished and verified.** Never batch finished work, never leave it only on the local disk, never end a session with verified work unpushed.
-- "Finished" means: the checks of section 8 pass, **and** the change is on GitHub. Until it is pushed, the task is not done.
-- One coherent change = one commit with a conventional message (`feat(shorts): ...`, `fix(export): ...`, `docs: ...`). Push as you go: longer work goes on a branch and is pushed at every milestone, not only at the end.
-- If `git push` is not available in your environment (no credentials in the sandbox), use the GitHub tooling available to you — the GitHub MCP plugin's `push_files` / `create_or_update_file` / `create_pull_request` tools. The rule is the same: the work lands on GitHub **now**, not later.
+- **Every change, no matter how small, must land on GitHub on the `main` branch of `origin` (`saraturned-boop/Concat`) as soon as it is finished and verified.** Never batch finished work, never leave it only on the local disk, never end a session with verified work unpushed.
+- **Always push to `main` directly.** A finished, verified change is never parked on a side branch: it is committed to `main` and pushed now. Side branches are for the owner's own experiments only — never for delivering finished work.
+- "Finished" means: the checks of section 8 pass, **and** the change is on GitHub on `main`. Until it is pushed, the task is not done.
+- One coherent change = one commit with a conventional message (`feat(shorts): ...`, `fix(export): ...`, `docs: ...`).
+- If `git push` is not available in your environment (no credentials in the sandbox), use the GitHub tooling available to you — the GitHub MCP plugin's `push_files` / `create_or_update_file` tools, which write to `main` directly. The rule is the same: the work lands on GitHub **now**, not later.
 - `upstream` = `jub0t/Concat` is read-only. Never push there, never force-push `main`, never commit secrets.
 
 ### R5 — Honest reporting
@@ -98,7 +100,7 @@ The owner judges the product largely on **speed**. A change that measurably slow
 - On Android, memory is scarce: keep models/jniLibs small, use the existing caches (`MediaCache` LRU), and when export/engine paths change, run the smoke check (`scripts/ci/smoke-android.sh --export ...`).
 - If your change could plausibly affect performance, **measure before and after** (export a fixture project, note startup time / export time / memory) and report the numbers honestly in R5.
 
-## 4. The style of the program — know how Concat is built and looks
+## 4. The style of the program — know how VidPilot is built and looks
 
 - **Visual language**: dark theme with a lime accent, Inter font (bundled on Android under `res/font`), tokens (surfaces, text, accent, status and clip-kind colours, spacing, radii, motion) defined once in `ui/theme/*.slint` on desktop and mirrored in `android-native/.../ui/theme/Theme.kt` on Android. Keep both in sync when you change a token.
 - **Phone layout convention**: preview on top, timeline below, tools along the bottom; editor tools appear as bottom sheets/panels (`Sheets.kt`, `Panels.kt`).
@@ -137,7 +139,7 @@ The owner judges the product largely on **speed**. A change that measurably slow
 | `src/crates/concat-corpus` | The test corpus runner (golden-frame cases in `src/corpus/cases/`). |
 | `src/crates/concat` | **The desktop app**: Slint UI (`ui/`), studio (`studio/`), pages (`panes/`). |
 | `android-native/` | **The Android app**: Kotlin + Compose. UI in `app/src/main/java/app/concat/editor/ui/`, engine bridge in `engine/`, export in `export/`, fake bridge for UI-only dev in `FakeEngineBridge.kt`. |
-| `docs/MCP.md` | How to point an MCP client at Concat; the tool list. |
+| `docs/MCP.md` | How to point an MCP client at VidPilot; the tool list. |
 | `models/manifest.toml` | Every downloadable model (checked by CI). |
 | `scripts/locales.py`, `scripts/models.py` | String and model inventories (CI-checked). |
 
@@ -223,7 +225,7 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
 4. [ ] **Performance held (R7):** no unmeasured risk to speed or memory on Windows or phones; hot paths clean; measured on the `app` profile if relevant.
 5. [ ] **Checks green (R3):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (from `src/`); `cargo check -p concat` if any `.slint` wiring changed; `scripts/locales.py` if strings changed; `scripts/models.py --check` if models changed; the Android app still builds if engine or Android code changed.
 6. [ ] **Conventions kept (R3):** exact `Rational` time, arena handles, threads not async, `log` facade, SPDX headers, no new dependencies without approval, nothing uploads anywhere.
-7. [ ] **Pushed now (R4):** committed and pushed to `saraturned-boop/Concat` immediately after verification.
+7. [ ] **Pushed now (R4):** committed and pushed to `main` on `saraturned-boop/Concat` immediately after verification.
 8. [ ] **Reported honestly (R5):** what existed, what changed, how verified, what remains.
 
 ## 10. Licence, trademark, upstream
@@ -235,28 +237,29 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
   ```
   Use it exactly as it is; do not add your own copyright line.
 - Third-party code brought in must be permissively licensed (MIT, BSD, Apache-2.0, zlib, ISC...). No GPL/AGPL/LGPL code can be merged.
-- **Trademark:** the Concat name and logo are *not* covered by the AGPL grant (`TRADEMARK.md`). Any distributed fork must ship under its own name. Keep this in mind for anything the owner distributes.
+- **Trademark:** the Concat name and logo are *not* covered by the AGPL grant (`TRADEMARK.md`) — which is why this fork ships as **VidPilot**, under its own name and mark. The VidPilot name and mark are the owner's own; see `TRADEMARK.md`.
 - `CLA.md` / `CONTRIBUTING.md` terms apply to contributions sent *upstream* to `jub0t/Concat`. Work on this fork is the owner's own product under AGPL.
 
 ---
 
-# النسخة العربية — سياق مشروع Concat لأي وكيل ذكاء اصطناعي (ملزمة أيضاً)
+# النسخة العربية — سياق مشروع VidPilot لأي وكيل ذكاء اصطناعي (ملزمة أيضاً)
 
 > **أيها الوكيل:** قبل أي تعديل أو تحسين في هذا البرنامج، اقرأ هذا الملف كاملاً. هذه قواعد المالك، وهي ملزمة.
 
 ## 1. هوية المستودع
 
-- هذا المستودع هو **`saraturned-boop/Concat`**، النسخة (Fork) العاملة من **`jub0t/Concat`**. كل العمل يُدفع إلى هنا (origin)، ولا يُدفع أبداً إلى المستودع الأصلي (upstream).
-- Concat محرر فيديو مجاني ومفتوح المصدر (AGPL-3.0) يعمل محلياً بالكامل. **محرك Rust واحد وتطبيقان:**
+- هذا المستودع (**`saraturned-boop/Concat`**) هو منتج المالك **VidPilot**: استوديو آلي للمقاطع القصيرة والفيديو الطويل، مبنيّ على **`jub0t/Concat`** (محرك المحرر مفتوح المصدر الذي يعمل عليه). كل العمل يُدفع إلى هنا (origin)، ولا يُدفع أبداً إلى المستودع الأصلي (upstream).
+- VidPilot مجاني ومفتوح المصدر (AGPL-3.0)، محلي أولاً، وعبر المنصات. **محرك Rust واحد وتطبيقان:**
   - **ويندوز / ماك / لينكس**: واجهة Slint في الحزمة `src/crates/concat`.
   - **أندرويد**: Kotlin + Jetpack Compose في `android-native/`، وتشغيل نفس المحرك عبر جسر UniFFI (`src/crates/concat-mobile`)، والتطبيق يعدّل فقط عبر واجهة JSON API.
+- المنتج يُوزَّع باسمه وعلامته الخاصة — **VidPilot** (`assets/brand/vidpilot-mark.svg`، `TRADEMARK.md`)؛ اسم Concat وشعاره ملك للمشروع الأصلي وليس لنا استخدامهما.
 - كل شيء يعمل على الجهاز وبدون إنترنت؛ ملفات المستخدم لا تترك جهازه أبداً. **لا تكسر هذه القاعدة أبداً.**
 - المحرر قابل للتشغيل بواسطة الوكلاء: خادم **MCP** مدمج (`concat --mcp`، الشرح في `docs/MCP.md`)، وواجهة JSON-RPC، وسطر أوامر (`concat-cli`).
 - **الخطأ الأكثر شيوعاً: جذر مساحة عمل Cargo هو `src/` وليس جذر المستودع.** كل أوامر `cargo` تُنفَّذ من داخل `src/`.
 
 ## 2. رؤية المالك — كل العمل يخدمها
 
-يحوّل المالك برنامج Concat إلى استوديو احترافي آلي لإنشاء المحتوى:
+**VidPilot هو هذا الاستوديو الاحترافي الآلي لإنشاء المحتوى.** الرؤية التي يخدمها كل العمل:
 
 1. إنتاج **كل أنواع وأشكال محتوى الشورتس (Shorts/Reels/TikTok) والفيديوهات الطويلة** بجودة احترافية.
 2. **بضغطة زر واحدة**: زر واحد ينتج فيديو جاهزاً للنشر تلقائياً (تحليل، اختيار أفضل اللحظات، قص، ترجمات، تنسيق، تصدير).
@@ -282,7 +285,7 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
 
 - **أول إجراء عند طلب أي ميزة: ابحث في الكود.** الميزة موجودة على الأرجح — هذا محرر فيديو احترافي كامل.
 - اقرأ قائمة الموجود (القسم 6)، ثم `src/README.md` و`docs/MCP.md`، ثم ابحث (`grep`/ripgrep) في `src/crates/` و`android-native/` قبل كتابة أي سطر.
-- مثال المالك: "اجعل البرنامج يقص المقاطع تلقائياً". Concat يملك فعلاً: قصاً احترافياً دقيقاً بالإطار (تقسيم/تشذيب/ripple/خط زمني مغناطيسي متعدد المسارات)، **وكذلك** تحليلاً آلياً في `concat-footage` (لحظات = إبراز مقاطع تلقائياً، أشخاص = تتبع الوجوه، إعادة تأطير تلقائية، إيقاعات، إزالة السكتات وحشو الكلام، التحرير عبر النص). الصواب هو *العثور على هذا النظام وتوسيعه*، لا إنشاء "قص تلقائي" موازٍ من الصفر.
+- مثال المالك: "اجعل البرنامج يقص المقاطع تلقائياً". المحرك يملك فعلاً: قصاً احترافياً دقيقاً بالإطار (تقسيم/تشذيب/ripple/خط زمني مغناطيسي متعدد المسارات)، **وكذلك** تحليلاً آلياً في `concat-footage` (لحظات = إبراز مقاطع تلقائياً، أشخاص = تتبع الوجوه، إعادة تأطير تلقائية، إيقاعات، إزالة السكتات وحشو الكلام، التحرير عبر النص). الصواب هو *العثور على هذا النظام وتوسيعه*، لا إنشاء "قص تلقائي" موازٍ من الصفر.
 - أعلن نتيجة الفحص قبل التنفيذ: "موجود: نعم/لا، أين، وما الناقص بالتحديد".
 - إن كانت الميزة موجودة لكنها ناقصة شيئاً، فوسّعها ولا تكرّرها.
 
@@ -297,12 +300,13 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
 - لا تبعيات جديدة دون موافقة المالك الصريحة. والتزم عادات الكود: الوقت `Rational` دقيق (وليس `f64` أبداً)، مقابض Arena (لا مؤشرات)، خيوط لا async، السجلات عبر واجهة `log` (ليس stdout)، وترويسة SPDX في كل ملف جديد (القسم 10).
 - نفّذ فحوصات القسم 8 قبل الإبلاغ عن أي شيء. التعديل الذي يفشل في fmt/clippy/الاختبارات ليس تعديلاً، بل مشكلة.
 
-### القاعدة 4 — ادفع كل تغيير إلى GitHub فوراً
+### القاعدة 4 — ادفع كل تغيير إلى فرع `main` على GitHub فوراً ودائماً
 
-- **كل تغيير، مهما كان صغيراً، يجب أن يصل إلى GitHub (`origin` = `saraturned-boop/Concat`) فور انتهائه والتحقق منه.** لا تجميع للعمل المنجز، ولا تركه على القرص المحلي فقط، ولا إنهاء جلسة وعمل متحقق منه غير مدفوع.
-- "منجز" يعني: فحوصات القسم 8 ناجحة **و**التغيير على GitHub. قبل الدفع، المهمة ليست منتهية.
-- تغيير مترابط واحد = دفعة واحدة برسالة تقليدية (`feat(...)`، `fix(...)`، `docs: ...`). ادفع أثناء العمل: المهام الأطول تُنفَّذ على فرع وتُدفع عند كل مرحلة، لا في النهاية فقط.
-- إن لم يكن `git push` متاحاً في بيئتك (لا مفاتيح اعتماد في بيئة التنفيذ)، استخدم أدوات GitHub المتاحة لك — أدوات إضافة GitHub في الـ MCP (`push_files` / `create_or_update_file` / `create_pull_request`). القاعدة واحدة: العمل يصل إلى GitHub **الآن**، لا لاحقاً.
+- **كل تغيير، مهما كان صغيراً، يجب أن يصل إلى GitHub على فرع `main` في `origin` (`saraturned-boop/Concat`) فور انتهائه والتحقق منه.** لا تجميع للعمل المنجز، ولا تركه على القرص المحلي فقط، ولا إنهاء جلسة وعمل متحقق منه غير مدفوع.
+- **ادفع دائماً إلى `main` مباشرة.** التغيير المنجز المتحقق منه لا يُركن على فرع جانبي أبداً: يُلتزم على `main` ويُدفع الآن. الفروع الجانبية لتجارب المالك الخاصة فقط — وليست أبداً لتسليم العمل المنجز.
+- "منجز" يعني: فحوصات القسم 8 ناجحة **و**التغيير على GitHub على فرع `main`. قبل الدفع، المهمة ليست منتهية.
+- تغيير مترابط واحد = دفعة واحدة برسالة تقليدية (`feat(...)`، `fix(...)`، `docs: ...`).
+- إن لم يكن `git push` متاحاً في بيئتك (لا مفاتيح اعتماد في بيئة التنفيذ)، استخدم أدوات GitHub المتاحة لك — أدوات إضافة GitHub في الـ MCP (`push_files` / `create_or_update_file`) وهي تكتب على `main` مباشرة. القاعدة واحدة: العمل يصل إلى GitHub **الآن**، لا لاحقاً.
 - `upstream` = `jub0t/Concat` للقراءة فقط. لا تدفع إليه أبداً، ولا تستخدم force-push على الفرع الرئيس، ولا تلتزم أسراراً أو مفاتيح.
 
 ### القاعدة 5 — تقرير صادق
@@ -339,7 +343,7 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
 - على أندرويد الذاكرة محدودة: حافظ على صغر النماذج وjniLibs، استخدم التخزينات المؤقتة الموجودة (`MediaCache` LRU)، وعند تغيير مسارات التصدير/المحرك شغّل الفحص (`scripts/ci/smoke-android.sh --export ...`).
 - إن كان تعديلك قد يؤثر على الأداء ولو افتراضياً، **قِس قبل وبعد** (صدّر مشروعاً تجريبياً، دوّن وقت البدء/وقت التصدير/الذاكرة) وأبلغ الأرقام بصدق (القاعدة 5).
 
-## 4. ستايل البرنامج — اعرف كيف بُني Concat وكيف يبدو
+## 4. ستايل البرنامج — اعرف كيف بُني VidPilot وكيف يبدو
 
 - **اللغة البصرية**: ثيم داكن بلمسة لون لايم، خط Inter (مضمّن على أندرويد في `res/font`)، الرموز (الأسطح، النص، اللون المميز، ألوان الحالة وأنواع المقاطع، التباعد، الانحناءات، الحركة) معرّفة مرة واحدة في `ui/theme/*.slint` على الحاسوب ومقابلة في `android-native/.../ui/theme/Theme.kt` على أندرويد. أبقِ الاثنين متزامنين عند تغيير رمز.
 - **اصطلاح تخطيط الهاتف**: المعاينة في الأعلى، الخط الزمني أسفلها، الأدوات أسفل الشاشة؛ أدوات المحرر تظهر كأوراق سفلية/لوحات (`Sheets.kt`، `Panels.kt`).
@@ -400,12 +404,12 @@ Useful docs: `src/README.md` (engine map), `docs/MCP.md` (drive the app as an ag
 4. الأداء محفوظ (القاعدة 7): لا خطر غير مُقاس على السرعة أو الذاكرة على ويندوز أو الهواتف؛ المسارات الساخنة نظيفة؛ القياس على نسخة `app` عند اللزوم.
 5. الفحوصات خضراء (القاعدة 3): fmt وclippy وtests من `src/`، و`cargo check -p concat` عند لمس `.slint`، و`locales.py` عند النصوص، و`models.py --check` عند النماذج، وبناء أندرويد عند تعديل المحرك أو أندرويد.
 6. الالتزامات محفوظة (القاعدة 3): وقت `Rational`، مقابض Arena، خيوط لا async، واجهة `log`، ترويسات SPDX، لا تبعيات جديدة دون موافقة، لا شيء يُرفع للإنترنت.
-7. مدفوع الآن (القاعدة 4): ملتزم ومدفوع إلى `saraturned-boop/Concat` فور التحقق.
+7. مدفوع الآن (القاعدة 4): ملتزم ومدفوع إلى فرع `main` على `saraturned-boop/Concat` فور التحقق.
 8. تقرير صادق (القاعدة 5): الموجود/المغيّر/كيف تم التحقق/المتبقي.
 
 ## 10. الترخيص والعلامة التجارية
 
 - الكود مرخص **AGPL-3.0-or-later**؛ كل ملف مصدر جديد يبدأ بترويسة SPDX المذكورة في القسم الإنجليزي نصاً كما هي.
 - الكود الخارجي المضاف يجب أن يكون برخصة متساهلة (MIT/BSD/Apache-2.0/zlib/ISC)؛ لا يُدمج كود GPL/AGPL/LGPL.
-- **العلامة التجارية**: اسم Concat وشعاره خارجان عن رخصة AGPL (`TRADEMARK.md`) — أي توزيع لهذه النسخة يجب أن يحمل اسماً خاصاً به. خذ هذا بالحسبان في أي توزيع يخطط له المالك.
+- **العلامة التجارية**: اسم Concat وشعاره خارجان عن رخصة AGPL (`TRADEMARK.md`) — ولهذا تُوزَّع هذه النسخة باسم **VidPilot** وبعلامتها الخاصة. اسم VidPilot وعلامته ملك المالك؛ انظر `TRADEMARK.md`.
 - شروط `CLA.md`/`CONTRIBUTING.md` تخص المساهمات إلى المستودع الأصلي فقط؛ العمل هنا منتج المالك الخاص تحت AGPL.

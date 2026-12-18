@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Jareer Abdullah -->
+
+<!-- The launcher icon on every device this app supports (minSdk 26): an
+     adaptive icon of the VidPilot mark. The legacy PNGs in mipmap-* stay as
+     the pre-adaptive fallback and are regenerated from the same mark by
+     scripts/make-vidpilot-icons.py. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/vidpilot_launcher_background"/>
+    <foreground android:drawable="@drawable/vidpilot_launcher_foreground"/>
+    <monochrome android:drawable="@drawable/vidpilot_launcher_monochrome"/>
+</adaptive-icon>

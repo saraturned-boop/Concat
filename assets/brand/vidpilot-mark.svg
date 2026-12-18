@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="VidPilot">
+  <title>VidPilot</title>
+  <desc>The VidPilot mark: a play triangle flying over a pilot's chevron, on deep navy.</desc>
+  <rect width="512" height="512" rx="112" fill="#101B2E"/>
+  <path d="M206,112 L206,344 L374,228 Z" fill="#F4F6FA" stroke="#F4F6FA" stroke-width="18" stroke-linejoin="round"/>
+  <path d="M170,382 L256,436 L342,382" fill="none" stroke="#F0B429" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

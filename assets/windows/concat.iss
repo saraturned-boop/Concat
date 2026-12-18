@@ -1,9 +1,9 @@
-; Concat's Windows installer.
+; VidPilot's Windows installer.
 ;
 ; Built by build-app.yml with Inno Setup from the staged folder the .msi
 ; is also made of, so the two ship the same files; this is the one a
-; person double-clicks, and it puts Concat in the Start menu and can take
-; it out again. Everything it needs is handed in on the command line:
+; person double-clicks, and it puts VidPilot in the Start menu and can
+; take it out again. Everything it needs is handed in on the command line:
 ;
 ;   iscc /DVersion=0.2.14 /DArch=x64compatible /DSuffix=x86_64 ^
 ;        /DStage=C:\...\stage\Concat-0.2.14-windows-x86_64 /DOut=C:\...\stage ^
@@ -12,6 +12,8 @@
 ; Arch is Inno's own word for the machine: x64compatible for the x86_64
 ; build (which also installs on ARM PCs, under emulation), arm64 for the
 ; native one. Suffix is the bundle's word for it, which names the file.
+; The display names say VidPilot, the product; the file names and paths
+; the toolchain hands around still say concat, the crate.
 
 #ifndef Version
   #error Version is required
@@ -33,22 +35,22 @@
 ; One id for the life of the product, so an install over an older one is
 ; an upgrade and not a second copy.
 AppId={{7B1E5C3A-3B9E-4F0B-9C6D-2F1D0C0A0C47}
-AppName=Concat
+AppName=VidPilot
 AppVersion={#Version}
-AppVerName=Concat {#Version}
-AppPublisher=Concat contributors
-AppPublisherURL=https://github.com/jub0t/Concat
-AppSupportURL=https://github.com/jub0t/Concat/issues
-AppUpdatesURL=https://github.com/jub0t/Concat/releases
-DefaultDirName={autopf}\Concat
-DefaultGroupName=Concat
+AppVerName=VidPilot {#Version}
+AppPublisher=VidPilot contributors
+AppPublisherURL=https://github.com/saraturned-boop/Concat
+AppSupportURL=https://github.com/saraturned-boop/Concat/issues
+AppUpdatesURL=https://github.com/saraturned-boop/Concat/releases
+DefaultDirName={autopf}\VidPilot
+DefaultGroupName=VidPilot
 DisableProgramGroupPage=yes
 LicenseFile=..\..\LICENSE
 OutputDir={#Out}
 OutputBaseFilename=Concat-{#Version}-windows-{#Suffix}-setup
 SetupIconFile=..\icons\concat.ico
 UninstallDisplayIcon={app}\concat.ico
-UninstallDisplayName=Concat
+UninstallDisplayName=VidPilot
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -88,7 +90,7 @@ Name: "chinesetraditional"; MessagesFile: "languages\ChineseTraditional.isl"
 Name: "korean"; MessagesFile: "languages\Korean.isl"
 Name: "croatian"; MessagesFile: "languages\Croatian.isl"
 Name: "hungarian"; MessagesFile: "compiler:Languages\Hungarian.isl"
-Name: "farsi"; MessagesFile: "languages\Farsi.isl"
+Name: "farsi"; MessagesFile: "compiler:Languages\Farsi.isl"
 Name: "dutch"; MessagesFile: "compiler:Languages\Dutch.isl"
 Name: "hebrew"; MessagesFile: "compiler:Languages\Hebrew.isl"
 Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
@@ -109,19 +111,19 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs crea
 Source: "..\icons\concat.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Concat"; Filename: "{app}\concat.exe"; IconFilename: "{app}\concat.ico"
+Name: "{autoprograms}\VidPilot"; Filename: "{app}\concat.exe"; IconFilename: "{app}\concat.ico"
 ; The way in when a graphics driver draws the window as coloured squares:
 ; it turns off Settings > General > Draw on the GPU, which that window hides.
-Name: "{autoprograms}\Concat (safe graphics)"; Filename: "{app}\concat.exe"; Parameters: "--software"; IconFilename: "{app}\concat.ico"
-Name: "{autodesktop}\Concat"; Filename: "{app}\concat.exe"; IconFilename: "{app}\concat.ico"; Tasks: desktopicon
+Name: "{autoprograms}\VidPilot (safe graphics)"; Filename: "{app}\concat.exe"; Parameters: "--software"; IconFilename: "{app}\concat.ico"
+Name: "{autodesktop}\VidPilot"; Filename: "{app}\concat.exe"; IconFilename: "{app}\concat.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\concat.exe"; Description: "{cm:LaunchProgram,Concat}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\concat.exe"; Description: "{cm:LaunchProgram,VidPilot}"; Flags: nowait postinstall skipifsilent
 
 [CustomMessages]
 ; In English for every language: the vendored translations stay verbatim.
-RemoveLocalData=Remove Concat's downloaded models, caches and logs as well?%n%n%1%n%nYour settings are kept.
-RemoveLocalDataFailed=Could not remove all of Concat's local data:%n%n%1%n%nSome files may be in use. You can delete this folder manually.
+RemoveLocalData=Remove VidPilot's downloaded models, caches and logs as well?%n%n%1%n%nYour settings are kept.
+RemoveLocalDataFailed=Could not remove all of VidPilot's local data:%n%n%1%n%nSome files may be in use. You can delete this folder manually.
 
 [Code]
 // The models, caches and logs live in %LOCALAPPDATA%\app.concat.editor

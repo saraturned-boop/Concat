@@ -61,7 +61,7 @@ fn main() {
                 file.display().to_string()
             ));
         }
-        table.push_str("];\n");
+        table.push_str("]);\n");
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("out dir"))
             .join("text_presets.rs");
         std::fs::write(out, table).expect("write text_presets.rs");
@@ -87,7 +87,6 @@ fn main() {
         files.sort();
         let mut table = String::from("pub static CARDS: &[(&str, &[u8])] = &[\n");
         for file in &files {
-            println!("cargo:rerun-if-changed={}", file.display());
             let id = file
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -111,12 +110,12 @@ fn main() {
         let icon = "../../../assets/icons/concat.ico";
         println!("cargo:rerun-if-changed={icon}");
         // The file's name and description as Windows shows them in its
-        // properties, and as code signing checks them: "Concat" in every
+        // properties, and as code signing checks them: "VidPilot" in every
         // build, where the default would be the crate's lower-case name.
         winresource::WindowsResource::new()
             .set_icon(icon)
-            .set("ProductName", "Concat")
-            .set("FileDescription", "Concat")
+            .set("ProductName", "VidPilot")
+            .set("FileDescription", "VidPilot")
             .set(
                 "LegalCopyright",
                 "Copyright 2026 Jareer Abdullah, AGPL-3.0-or-later",

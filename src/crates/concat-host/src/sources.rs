@@ -491,7 +491,7 @@ mod tests {
                         "{} was already made once",
                         source.name
                     );
-                    seen.push(source.name);
+                    seen.push(source.name.clone());
                     mark_used(&dirs, &channel, &source).unwrap();
                 }
                 Pick::Exhausted { made } => {
@@ -628,6 +628,9 @@ mod tests {
         let body: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
         let port = listener.local_addr().expect("an address").port();
+        // The thread has the body's own copy, so the assertion below can
+        // hold the body itself against what landed on the disk.
+        let served = body.clone();
         std::thread::spawn(move || {
             // Two connections, no more: a second *network* attempt on
             // this test would fail - which is how the test knows the
@@ -642,8 +645,10 @@ mod tests {
                     .find_map(|line| line.strip_prefix("Range: bytes="))
                     .and_then(|range| range.trim_end_matches('-').parse::<usize>().ok());
                 let (status, slice) = match from {
-                    Some(from) if from < body.len() => ("206 Partial Content", &body[from..]),
-                    _ => ("200 OK", &body[..]),
+                    Some(from) if from < served.len() => {
+                        ("206 Partial Content", &served[from..])
+                    }
+                    _ => ("200 OK", &served[..]),
                 };
                 let _ = write!(
                     stream,

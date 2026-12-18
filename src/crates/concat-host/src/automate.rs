@@ -780,11 +780,9 @@ fn export_made(
     };
     let titles = titles.into_iter().map(|title| title.clip).collect();
     let request = export::request_for(&document, &project_dir, &spec, titles);
-    let written = export::run(
-        &request,
-        cancel,
-        &mut |step: crate::export::Progress| progress(step.frame, step.total),
-    );
+    let written = export::run(&request, cancel, &mut |step: crate::export::Progress| {
+        progress(step.frame, step.total)
+    });
     written.map(|_| video)
 }
 

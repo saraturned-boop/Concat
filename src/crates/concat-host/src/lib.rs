@@ -31,6 +31,7 @@ pub mod consolidate;
 mod consolidate_tests;
 pub mod crash;
 pub mod cutout;
+pub mod database;
 pub mod dirs;
 #[cfg(test)]
 mod earlier_project_tests;

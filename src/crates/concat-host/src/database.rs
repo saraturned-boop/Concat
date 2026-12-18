@@ -38,7 +38,7 @@
 //! paths they were made with, and moving gigabytes out from under a
 //! running window is the kind of risk this codebase does not take
 //! (see `AppDirs`). They are caches and downloads the app rebuilds on
-//! its own, by the split its own directories already make; a person who
+//! their own, by the split its own directories already make; a person who
 //! wants everything in one folder makes a `portable` folder beside the
 //! executable, which has always carried both.
 //!
@@ -52,8 +52,6 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-
-use crate::projects;
 
 /// The folder the app makes inside the one the person chose, and the name
 /// the database is known by when one is imported. One word, so a parent
@@ -378,6 +376,33 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes `bytes` to `path` whole: a new file beside it, then renamed
+/// over it - the same one-motion write the app's own small files go
+/// through, kept here so the module stands alone. The database's two
+/// files are written once and read back the moment after; what the
+/// pattern buys them is a crash between the write and the read leaving
+/// the old one rather than a cut-short new one.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!(
+            "could not write {}: it names no file",
+            path.display()
+        ));
+    };
+    let mut spelled = name.to_os_string();
+    spelled.push(format!(".saving.{}", std::process::id()));
+    let temporary = dir.join(spelled);
+    std::fs::write(&temporary, bytes)
+        .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
+    match std::fs::rename(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(format!("could not replace {}: {error}", path.display()))
+        }
+    }
+}
+
 /// Writes the pointer in the platform's config directory: the database
 /// the app runs on, as one line of JSON. Written the moment a database is
 /// made or imported, and the only thing of the app's state that stays in
@@ -393,7 +418,7 @@ pub fn write_pointer(platform: &Path, root: &Path) -> Result<(), String> {
     };
     let bytes =
         serde_json::to_vec(&pointer).map_err(|error| format!("could not encode it: {error}"))?;
-    projects::replace_whole(&platform.join(POINTER), &bytes)
+    write_whole(&platform.join(POINTER), &bytes)
 }
 
 /// The database the platform's config points at, when the pointer is there
@@ -472,12 +497,11 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Writes the header, atomically, the way the app's own files are
-/// written: a new file beside it, then one motion into place.
+/// Writes the header, whole, by [`write_whole]'s one motion.
 fn write(header_at: &Path, header: &Header) -> Result<(), String> {
     let bytes =
         serde_json::to_vec(header).map_err(|error| format!("could not encode it: {error}"))?;
-    projects::replace_whole(header_at, &bytes)
+    write_whole(header_at, &bytes)
 }
 
 #[cfg(test)]

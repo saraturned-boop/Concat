@@ -1,125 +1,70 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/concat-mark-dark.png" alt="Concat" width="100" />
+  <img src="../assets/brand/vidpilot-mark.svg" alt="VidPilot" width="100" />
 </p>
 
-<h1 align="center">Concat</h1>
-<h3 align="center">Penyunting video yang gratis, sumber terbuka, dan lintas platform.</h3>
+<h1 align="center">VidPilot</h1>
 
-<div align="center">
+<h3 align="center">Studio otomatis untuk Shorts dan video panjang.</h3>
 
-<img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/editor.png" alt="Concat editor" width="100%" />
+<p align="center">VidPilot mengubah rekaman menjadi video jadi yang siap terbit dengan sendirinya: menganalisis, memilih momen, memotong, menambahkan takarir, menata gaya, mengekspor — dengan judul, deskripsi, dan kata kunci untuk publikasinya. Satu mesin Rust, dua aplikasi: <b>Windows</b> dan <b>Android</b>.</p>
 
 <p align="center">
-  <a href="https://github.com/jub0t/Concat/releases"><img src="https://img.shields.io/github/downloads/jub0t/concat/total?style=flat&logo=github&logoColor=F8F8F8&label=Downloads&labelColor=212123&color=0568FD" alt="Total Downloads" /></a>
-  <a href="https://github.com/jub0t/Concat/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jub0t/Concat/ci.yml?style=flat&logo=githubactions&logoColor=F8F8F8&label=Build&labelColor=000000" alt="Build Status" /></a>
-  <a href="https://github.com/jub0t/Concat/releases"><img src="https://img.shields.io/badge/Version-0.2.14-0568FD?style=flat&logo=semver&logoColor=F8F8F8&labelColor=212123" alt="Concat Version 0.2.14" /></a>
-  <a href="https://discord.gg/DVuPfpXfqP"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=flat&logo=discord&logoColor=F8F8F8&labelColor=000000" alt="Join Concat Discord" /></a>
-  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-AGPL%20v3-0568FD?style=flat&logo=gnu&logoColor=F8F8F8&labelColor=212123" alt="License: AGPL-3.0-or-later" /></a>
+  <a href="https://github.com/saraturned-boop/Concat/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/saraturned-boop/Concat/ci.yml?style=flat&logo=githubactions&logoColor=F8F8F8&label=Build&labelColor=000000" alt="Status build" /></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/Lisensi-AGPL%20v3-0568FD?style=flat&logo=gnu&logoColor=F8F8F8&labelColor=212123" alt="Lisensi: AGPL-3.0-or-later" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20%C2%B7%20Android-0568FD?style=flat&labelColor=212123" alt="Platform: Windows dan Android" />
 </p>
 
-<p align="center">
-  <a href="https://www.star-history.com/jub0t/concat"><img src="https://api.star-history.com/badge?repo=jub0t/concat&type=rank" alt="Star History Rank" height="62" /></a>
-  <a href="https://concatapp.com/"><img src="../assets/download_button.svg" alt="Download Concat" width="251" /></a>
-  <a href="https://trendshift.io/repositories/191379?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-191379" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/191379" alt="jub0t%2FConcat | Trendshift" width="250" height="55"/></a>
-</p>
+> **Bahasa lain:** daftar 27 bahasa ada di [versi Inggris](../README.md).
 
-[🇬🇧 English](../README.md) · [🇩🇪 Deutsch](README.de.md) · [🇪🇸 Español](README.es.md) · [🇫🇷 Français](README.fr.md) · [🇮🇹 Italiano](README.it.md) · [🇳🇱 Nederlands](README.nl.md) · [🇵🇱 Polski](README.pl.md) · [🇧🇷 Português (Brasil)](README.pt-BR.md) · [🇷🇺 Русский](README.ru.md) · [🇺🇦 Українська](README.uk.md) · [🇹🇷 Türkçe](README.tr.md) · [🇦🇿 Azərbaycanca](README.az.md) · [🇭🇷 Hrvatski](README.hr.md) · [🇭🇺 Magyar](README.hu.md) · **🇮🇩 Bahasa Indonesia** · [🇻🇳 Tiếng Việt](README.vi.md) · [🇹🇭 ไทย](README.th.md) · [🇯🇵 日本語](README.ja.md) · [🇰🇷 한국어](README.ko.md) · [🇨🇳 简体中文](README.zh-Hans.md) · [🇹🇼 繁體中文](README.zh-TW.md) · [🇸🇦 العربية](README.ar.md) · [🇮🇱 עברית](README.he.md) · [🇮🇷 فارسی](README.fa.md) · [🇮🇳 हिन्दी](README.hi.md) · [🇵🇰 اردو](README.ur.md) · [🇧🇩 বাংলা](README.bn.md)
+## Untuk apa VidPilot
 
-> Diterjemahkan dari README bahasa Inggris pada 11 Oktober 2026. Versi bahasa Inggris adalah yang selalu diperbarui.
+- **Shorts, Reels, TikTok — dari rekaman panjang Anda.** Mesinnya sendiri yang menonton materinya: mentranskripsi apa yang diucapkan, menemukan momen-momen terkuat, menjaga setiap wajah tetap di dalam bingkai dengan pembingkaian ulang otomatis, memotong jeda dan kata pengisi, dan bisa menyelaraskan penyuntingan dengan irama lagu.
+- **Video panjang, selesai otomatis.** Alur yang sama menghasilkan video lengkap: potongan, takarir, tampilan, ekspor — hingga 4K 60.
+- **Paket siap terbit bersama setiap video.** Judul, deskripsi, dan kata kunci hasil generasi yang keluar bersama berkas jadi.
 
-## Sponsor Berbayar
-
-<table width="100%">
-  <tr>
-    <td align="center">
-      <a href="https://proxyon.io/?ref=RyT0teOs"><img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/proxyon_sponsor_logo.png" alt="Proxyon" width="80" /></a><br />
-      <a href="https://proxyon.io/?ref=RyT0teOs"><b>Proxyon</b></a><br />
-      <sub>Proxy bayar sesuai pemakaian untuk pengembang<br />Pakai kode <code>JUB0T</code> untuk diskon 20 %</sub>
-    </td>
-  </tr>
-</table>
-
-</div>
-
-> [!IMPORTANT]
-> **Situs web resmi Concat adalah [concatapp.com](https://concatapp.com/).** Build resmi hanya tersedia di sana dan di [GitHub Releases](https://github.com/jub0t/Concat/releases). Concat gratis dan tanpa iklan, jadi salinan yang berbayar atau menampilkan iklan bukan dari kami.
-
-## Tentang
-
-Concat adalah penyunting video gratis dan sumber terbuka untuk macOS, Windows, Linux, dan Android. Ia mencakup yang dibutuhkan sebagian besar suntingan: teks otomatis, isolasi suara, teks ke suara, penghapusan latar, animasi dan keyframe, efek dan judul, pemotongan multi-trek, ekspor 4K. Tanpa jebakan apa pun: tanpa tanda air, tanpa akun, tanpa langganan, tanpa unggahan.
-
-Semuanya berjalan lokal di mesin Rust native dengan kompositor GPU. Pasang, jatuhkan rekaman, potong. Model AI untuk teks, suara, dan pemotongan latar diunduh sekali dari Pengaturan dan setelah itu bekerja luring. Rekaman Anda tidak pernah meninggalkan disk Anda.
-
-**Cocok untuk:** TikTok, Reels, dan Shorts, video YouTube, tutorial dan rekaman layar, klip podcast, meme.
-
-**Juga untuk mesin:** API JSON-RPC, sehingga skrip dan agen AI juga bisa memotong video dengannya.
+> [!NOTE]
+> **Di mana proyek ini berada:** mesin dan alur analisis di balik semua ini sudah berdiri (lihat *Status*); orkestrasi sekali klik dan metadata publikasi yang dihasilkan otomatis sedang dalam pengembangan aktif — itulah peta jalan proyek ini, dan arah yang dilayani setiap perubahan di sini.
 
 ## Sorotan
 
-- 🚫 **Tanpa tanda air. Tanpa akun. Tanpa paywall.** Selamanya.
-- 🔒 **100% lokal.** Tidak ada yang diunggah, termasuk AI-nya. Berfungsi offline.
-- 💬 **Teks otomatis.** Dalam bahasa yang Anda ucapkan, dibuat di mesin Anda, sudah bergaya dan langsung ada di timeline.
-- 🎤 **Isolasi suara.** Pisahkan suara dari musik atau kebisingannya, atau buang suaranya, setiap bagian dengan levelnya sendiri.
-- 🗣️ **Teks ke suara + kloning suara.** Suara lokal gratis, atau suara apa pun dari rekaman beberapa detik. Di desktop.
-- 🧍 **Penghapusan latar, kunci kroma, dan masker.** Orang dan objek dipotong untuk Anda, layar hijau yang menghapus dirinya sendiri, dan setumpuk masker di setiap klip, masing-masing dengan mode dan keyframe sendiri.
-- 🌀 **Animasi Masuk, Keluar, dan Ulang.** Untuk klip, gambar, judul, dan bentuk. Masing-masing diputar di kartunya sebelum Anda memilih.
-- ✨ **100+ efek, filter, dan transisi, 25 efek suara.** Tampilan sinematik, guncangan dan benturan, retro, wipe, semuanya langsung di pratinjau. Transisi adalah klip yang Anda geser dan pangkas seperti klip lainnya.
-- 🎞️ **Keyframe.** Posisi, skala, ukuran, rotasi, opasitas, volume, parameter efek. Editor kurva bawaan.
-- 🏃 **Rampa dan kurva kecepatan.** Konstan atau digambar, halus atau lurus. Bingkai beku dan mundur.
-- 🪄 **Tingkatkan dan Stabilkan.** Pulihkan rekaman buram atau lawas, hingga 2K. Tenangkan bidikan yang goyang.
-- ✂️ **Potong cepat, potong tepat.** Pisah, pangkas, ripple, gabung, teks dan overlay yang tertaut, timeline magnetis jika Anda mau. Setiap potongan jatuh tepat di bingkai, sama di pratinjau dan di hasil ekspor.
-- 🎚️ **Multi-trek, multi-timeline.** Susun video, gambar diam, judul, dan bentuk di trek sebanyak yang Anda mau. Beberapa suntingan dalam satu proyek. Mode campuran, pangkas, balik.
-- 📝 **Judul dan bentuk.** Font, garis tepi, bayangan, pelat latar, emoji berwarna, dan preset untuk bahasa Arab, Tionghoa, Hindi, Thai, dan delapan bahasa lain. Bentuk dengan gradasi, bintang, garis luar, dan bayangan.
-- 🎙️ **Sulih suara dan pembersihan suara dengan satu sakelar.** Rekam di atas suntingan Anda. Peredam bising, penyempurna suara, penyetara volume. Plus tupai, robot, telepon, dan kawan-kawan.
-- 📤 **Ekspor.** H.264, HEVC, AV1, dengan encoder bawaan komputer Anda. Hingga 4K 60, warna 10-bit.
-- ⚡ **Cepat.** Proksi bawaan, jadi 4K digeser dengan mulus. Judul digambar di setiap inti, dan setiap efek siap begitu jendela terbuka.
-- 🛟 **Tetap jalan di mesin apa pun.** Saat chip grafis menyerah, pratinjau tetap menggambar.
-- 🤖 **Bisa diskrip.** API JSON-RPC yang bisa dipakai skrip dan agen AI untuk memotong video. Build dari kode sumber menambahkan alat baris perintah.
-- 🖥️ **macOS, Windows, Linux, Android.** 27 bahasa. Aplikasi yang sama, file proyek yang sama.
+- 🚫 **Tanpa watermark. Tanpa akun. Tanpa unggahan.** Rekaman Anda tidak pernah meninggalkan diska Anda: semuanya berjalan di mesin Anda, luring, termasuk AI-nya.
+- 🤖 **Mesin yang menyunting sendiri.** Momen ditemukan, orang dilacak dan dibingkai, jeda dan pengisi dipotong, irama diikuti — satu klik merangkai semuanya menjadi video jadi (sedang dikembangkan di kedua aplikasi).
+- 💬 **Takarir otomatis** dalam bahasa yang Anda ucapkan, bergaya dan berada di lini masa, dengan penyorotan kata per kata.
+- 🗣️ **Teks-ke-suara dan kloning suara** secara lokal, atau suara yang ditarik keluar dari deruannya dengan isolasi dan pembersihan suara.
+- 🧍 **Penghapus latar belakang, kroma kunci, topeng** — orang dan objek dipotongkan untuk Anda, di perangkat.
+- ✨ **100+ efek, filter, dan transisi, 25 efek suara**, keyframe dengan penyunting kurva, ramp kecepatan dan kurva kecepatan.
+- ✂️ **Pemotongan presisi per bingkai:** multitrack, banyak lini masa, ripple, lini masa magnetik, undo pada setiap penyuntingan.
+- 📤 **Ekspor:** H.264, HEVC, AV1 pada penyandi milik mesin Anda sendiri, hingga 4K 60 10-bit.
+- 🤝 **Dapat diskripkan dari hulu ke hilir:** server MCP bawaan (`concat --mcp`, [docs/MCP.md](MCP.md)) memungkinkan Claude dan agen AI lain menyunting proyek langsung, plus API JSON-RPC dan CLI.
 
-## Unduh
+## Status
 
-Dua jalan masuk:
+| Selesai | Sedang dikerjakan |
+| --- | --- |
+| Satu mesin Rust, dua aplikasi yang sudah dirilis (Windows, Android) — penyunting lengkap + alur analisis otomatis (transkripsi, momen, orang/pembingkaian ulang, irama, jeda, kata pengisi) | Alur produksi sekali klik di kedua antarmuka |
+| Permukaan otomatisasi: server MCP, API JSON-RPC, CLI, templat proyek | Judul, deskripsi, dan kata kunci yang dihasilkan otomatis |
+| 27 bahasa, lokal dulu, model AI luring | Paket publikasi / bantuan pengunggahan |
 
-1. **[Situs web](https://concatapp.com/)** memberi Anda build yang tepat untuk mesin Anda. Mulai dari sini.
-2. **[GitHub Releases](https://github.com/jub0t/Concat/releases)** punya setiap build untuk setiap platform, dengan pemasang, paket, dan checksum. Untuk saat Anda ingin memilih sendiri.
+## Membangun dari sumber
 
-Concat masih **beta**: ia bekerja, dan masih ada sisi kasarnya. [Beri tahu](https://github.com/jub0t/Concat/issues) saat Anda menemukannya.
+Anda perlu Rust 1.95 atau lebih baru (lihat `rust-version` di `src/Cargo.toml`), pustaka pengembangan FFmpeg 7+, cmake, dan kompiler C++.
 
-**Platform**
+```sh
+cd src
+cargo run -p concat          # jendela aplikasi
+cargo test                    # rangkaian pengujian
+```
 
-- ✅ **Windows** · x86_64 (build ARM sedang dijeda, lihat [#326](https://github.com/jub0t/Concat/issues/326)). Sebuah setup dan `.msi`. Jika SmartScreen menghentikan build tanpa tanda tangan: **More info** › **Run anyway**
-- ✅ **macOS** · Intel dan Apple Silicon. Jika macOS menolak membuka build tanpa tanda tangan: `xattr -dr com.apple.quarantine /Applications/Concat.app`
-- ✅ **Linux** · x86_64 dan ARM. `.deb`, `.rpm`, `.AppImage`, dan paket Arch. Juga Flatpak di **[Flatpark](https://flatpark.org/apps/app.concat.editor/)**, remote Flatpak komunitas yang membungkus `.deb` x86_64 setiap rilis dan ikut memperbarui bersamanya
-- ✅ **Android** · ponsel dan tablet
+Untuk Android: mesin di-cross-build dengan `scripts/ffmpeg-mobile.sh`, `scripts/sherpa-mobile.sh`, dan `scripts/android-libs.sh`, lalu `android-native/build-rust.sh` dan `./gradlew assembleRelease` — lihat `android-native/README.md`.
 
-✅ Didukung · 🚧 Dalam pengerjaan · 🧪 Perlu diuji
+Jika Anda mengubah teks yang ditampilkan antarmuka, jalankan `python3 scripts/locales.py` dari akar repositori. Detail lengkap: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-**Kebutuhan sistem** dan ukuran model opsional ada di [situs web](https://concatapp.com/guides/system-requirements).
+## Untuk agen AI dan skrip
 
-**[Code signing policy](../CODE_SIGNING.md)**
+VidPilot dibangun untuk dikendalikan oleh agen: server MCP bawaan (`concat --mcp` — satu baris untuk menyiapkan, [docs/MCP.md](MCP.md)), API yang sama disajikan sebagai JSON-RPC, dan `concat-cli` menggerakkan mesin tanpa antarmuka. `AGENTS.md` di akar repositori adalah konteks mengikat bagi setiap agen yang bekerja di repositori ini.
 
-## Cara berkontribusi
+## Kredit dan lisensi
 
-> [!IMPORTANT]
-> Cara terbaik berkontribusi adalah mengambil build dari halaman [Releases](https://github.com/jub0t/Concat/releases) dan memakainya: temukan di mana ia rusak, dan katakan di mana ia bisa lebih baik.
->
-> Siap menulis kode? [CONTRIBUTING.md](../CONTRIBUTING.md) membahas penyiapan, tata letak pohon, pemeriksaan yang dijalankan, dan bagaimana kontribusi dilisensikan. Mengendalikan Concat dari skrip, layanan, atau agen? [Dokumentasi pengembang](https://concatapp.com/docs) membahas API Concat dan transportnya: JSON-RPC. [Diskusi ini](https://github.com/jub0t/Concat/discussions/3) adalah tempat proyek diumumkan.
-> 
-> Kontributor bisa mendapatkan peran `@Contributor` di server Discord: cukup minta saja.
-
-## Riwayat bintang
-
-<a href="https://www.star-history.com/?repos=jub0t%2Fconcat&type=date&releases=&legend=bottom-right">
- <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=jub0t/concat&type=date&legend=bottom-right" />
-</a>
-
-## Kontributor
-
-<a href="https://github.com/jub0t/Concat/graphs/contributors">
-  <img alt="Contributors" src="https://contrib.rocks/image?repo=jub0t/concat">
-</a>
-
-## DMCA
-
-Jika Anda yakin ada sesuatu di repositori ini, di rilisnya, atau di paket maupun model yang didistribusikannya yang melanggar hak cipta Anda, kirim email ke [jub0trd@gmail.com](mailto:jub0trd@gmail.com) berisi deskripsi karya yang Anda miliki, tautan ke tempat materi yang melanggar itu muncul di sini, detail kontak Anda, pernyataan bahwa Anda dengan iktikad baik meyakini penggunaan tersebut tidak diizinkan oleh Anda, kuasa Anda, atau hukum, serta pernyataan, dengan ancaman sanksi atas sumpah palsu, bahwa pemberitahuan itu akurat dan bahwa Anda adalah pemilik atau berwenang bertindak atas nama pemilik, yang ditandatangani dengan tanda tangan fisik atau elektronik Anda. Pemberitahuan yang sah segera ditindaklanjuti, dan siapa pun yang materinya dihapus dapat mengirim pemberitahuan balasan (counter-notice) ke alamat yang sama.
+- VidPilot adalah perangkat lunak bebas di bawah **[AGPL-3.0-or-later](../LICENSE)**.
+- Dibangun di atas **[Concat](https://github.com/jub0t/Concat)**, penyunting video bebas sumber terbuka dari [jub0t](https://github.com/jub0t) — VidPilot adalah fork darinya, didistribusikan dengan nama dan tanda miliknya sendiri (lihat [TRADEMARK.md](../TRADEMARK.md)). Nama Concat dan logonya milik proyek Concat.
+- Nama dan tanda VidPilot milik proyek ini sendiri: segitiga putar yang terbang di atas chevron juru pilot, di `assets/brand/vidpilot-mark.svg`.

@@ -3,7 +3,7 @@
 
 import { I18n } from "i18n.slint";
 import { Theme } from "theme/theme.slint";
-import { CopyChip, Modal } from "primitives/modal.slint";
+import { Button, CopyChip, Modal } from "primitives/modal.slint";
 import { FocusRing } from "primitives/focus-ring.slint";
 import { Glyph, Icon } from "icons.slint";
 import { ThinScrollbar } from "primitives/scrollbar.slint";
@@ -172,6 +172,82 @@ export struct OnboardingData {
     /// Non-empty: the notice under the cards, saying why what was picked
     /// did not take. A picker dismissed says nothing - it changed
     /// nothing.
+    error: string,
+}
+
+/// One channel of the person's, as its card on the launch screen is:
+/// everything the card says, and nothing about how it is made - the
+/// card is a door in, and the verbs it carries.
+export struct ChannelData {
+    /// The channel's id: what every verb about the channel names.
+    id: string,
+    /// What the person called it - the card's whole identity to the eye.
+    name: string,
+    /// Which mark the card draws: 0 the green-screen, 1 the Minecraft, 2
+    /// a kind this build does not know but keeps.
+    kind: int,
+    /// The card's one line of life - "5 clips · 2 made" - built where the
+    /// words are, in the language chosen.
+    count: string,
+    /// A press of its Generate is running: the card shows where it has
+    /// got instead of the verb.
+    generating: bool,
+    /// 0 fetching the clip, 1 making the project, 2 writing the video.
+    stage: int,
+    /// 0 to 1 of the stage - bytes of the whole, frames of the whole.
+    progress: float,
+}
+
+/// One clip of a channel's pool, as the channel's sheet lists it: its
+/// name for the person, the link it is, and whether a video of it has
+/// already been made - the no-repeat rule, visible.
+export struct SourceRowData {
+    /// The clip's id: what taking it out names.
+    id: string,
+    name: string,
+    /// The link, elided to its shape: the person knows their links.
+    url: string,
+    /// A video of this clip has been made already; it will not be picked
+    /// again.
+    used: bool,
+}
+
+/// The channel's sheet, as one struct - the same shape the other
+/// sheets' state takes, and for the same reason: one sheet's worth of
+/// state, so a partial update can never show half of two channels.
+export struct ChannelSheetData {
+    /// The sheet is up on the channel whose name is `name`.
+    open: bool,
+    /// The channel's own name, as the sheet's title.
+    name: string,
+    /// The line of life, as the card's - clips and made, counted where
+    /// the words are.
+    count: string,
+    /// A press is running on this channel: the sheet's Generate shows
+    /// where it has got instead of the verb, as the card's does.
+    generating: bool,
+    stage: int,
+    progress: float,
+    /// Non-empty: the notice under the verbs, saying why the last thing
+    /// did not take.
+    error: string,
+    /// The new clip's name and link, as typed and not yet added.
+    source-name: string,
+    source-url: string,
+}
+
+/// The add-a-channel sheet: the kind the new channel makes, chosen of
+/// the two cards, and the name it will go by. One struct, one sheet's
+/// worth of state.
+export struct ChannelAddData {
+    open: bool,
+    /// 0 the green-screen kind, 1 the Minecraft kind: which card is
+    /// taken. The card itself answers with its own index.
+    kind: int,
+    /// The name, as typed; it opens on the kind's own words, and the
+    /// person's typing is kept as typed.
+    name: string,
+    /// Non-empty: the notice under the form.
     error: string,
 }
 
@@ -1744,6 +1820,246 @@ component NewsCard inherits Pressable {
     }
 }
 
+// ── the channels ─────────────────────────────────────────────────────────
+
+// One channel of the person's, as a card on the launch screen: the mark
+// of its kind, its name, its one line of life, and the one verb that is
+// the whole point of a channel - Generate - or, while one is running,
+// where that press has got and the stop for it. The card itself is the
+// door into the channel: opened, its sheet comes up - the clips of its
+// pool, the link that joins it, and the settings of everything it
+// makes.
+component ChannelCard inherits Pressable {
+    in property <ChannelData> channel;
+    callback generate();
+    callback stop();
+    /// The card was clicked: the channel's sheet comes up.
+    callback opened();
+
+    label: root.channel.name;
+    radius: 16px;
+    // One share of whatever the row has, and no less than this: one
+    // channel gets a wide card, four get even ones, and a dozen are
+    // narrow cards rather than cards that scrolled out of reach.
+    min-width: 150px;
+    horizontal-stretch: 1;
+    height: card.preferred-height;
+    background: root.lit || root.down ? Theme.launch-raised : Theme.launch-field;
+
+    card := VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            // The kind's own mark, small: the upright green frame, or the
+            // cube - the same marks the first-run choice's cards draw.
+            if root.channel.kind == 0: GreenScreenMark { room: 34px; }
+            if root.channel.kind == 1: CubeMark { size: 34px; tint: Theme.fg; }
+            if root.channel.kind == 2: Icon {
+                glyph: Glyph.film;
+                size: 26px;
+                weight: 1.8;
+                tint: Theme.fg-dim;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.channel.name;
+                    color: Theme.fg;
+                    font-size: 15px;
+                    font-weight: Theme.weight-title;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Text {
+            text: root.channel.count;
+            color: Theme.fg-dim;
+            font-size: Theme.fs;
+            overflow: elide;
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // The verb, or the running of it. While a press runs, the card
+        // says where it has got and offers the stop - the verb waits
+        // for it, on the pattern a download's row follows.
+        if !root.channel.generating: verb := Pressable {
+            label: I18n.t("channels.generate");
+            height: 38px;
+            radius: 10px;
+            background: verb.down
+                ? Theme.fg.with-alpha(0.82)
+                : verb.lit
+                    ? Theme.fg.with-alpha(0.9)
+                    : Theme.fg;
+
+            animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+
+                Icon {
+                    glyph: Glyph.play;
+                    size: 13px;
+                    weight: 2.4;
+                    tint: Theme.launch-page;
+                }
+
+                Text {
+                    text: I18n.t("channels.generate");
+                    color: Theme.launch-page;
+                    font-size: Theme.fs;
+                    font-weight: Theme.weight-title;
+                    vertical-alignment: center;
+                }
+            }
+
+            clicked => { root.generate(); }
+        }
+
+        if root.channel.generating: VerticalLayout {
+            spacing: 6px;
+
+            Text {
+                text: root.channel.stage == 0
+                    ? I18n.t("channels.fetching")
+                    : root.channel.stage == 1
+                        ? I18n.t("channels.making")
+                        : I18n.t("channels.writing");
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                overflow: elide;
+            }
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.launch-well;
+                clip: true;
+
+                Rectangle {
+                    width: parent.width * Math.max(0.0, Math.min(1.0, root.channel.progress));
+                    height: parent.height;
+                    background: Theme.fg;
+                }
+            }
+
+            // The stop: a press is stopped from its own card, the way a
+            // download is - a quiet word that is the button, on the
+            // pattern the sheet's links are.
+            stop := Pressable {
+                label: I18n.t("channels.stop");
+                height: 22px;
+                background: stop.lit ? Theme.launch-field : Colors.transparent;
+                border-radius: Theme.r-xs;
+
+                Text {
+                    width: parent.width;
+                    text: I18n.t("channels.stop");
+                    color: stop.lit ? Theme.fg : Theme.fg-dim;
+                    font-size: Theme.fs-sm;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                clicked => { root.stop(); }
+            }
+        }
+    }
+
+    clicked => { root.opened(); }
+}
+
+// The tile that adds a channel: not a card of the row's shape - it is
+// the door to making one, and a door is drawn as a lighter thing than
+// what it lets in. The plus of the new-project sheet's own verb, on a
+// card of its own.
+component AddChannelTile inherits Pressable {
+    callback add();
+
+    label: I18n.t("channels.add");
+    width: 148px;
+    height: tile-height.preferred-height;
+    radius: 16px;
+    // A hairline rather than a fill: the row's cards are the things that
+    // are; this is the thing that could be.
+    background: root.lit || root.down ? Theme.launch-raised : Theme.launch-panel;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+    tile-height := VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                glyph: Glyph.plus;
+                size: 22px;
+                weight: 2.2;
+                tint: Theme.fg-dim;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: I18n.t("channels.add");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+
+    clicked => { root.add(); }
+}
+
+// The channels of the person, as a section of the launch screen:
+// the heading, and a row of their cards that shares the width out
+// evenly - one channel gets a wide card, several get even ones, and
+// the tile that adds another rides at the row's end.
+component ChannelsRow inherits Rectangle {
+    in property <[ChannelData]> channels;
+    callback generate(id: string);
+    callback stop(id: string);
+    callback opened(id: string);
+    callback add();
+
+    height: body.preferred-height;
+
+    body := VerticalLayout {
+        spacing: 10px;
+
+        SectionHead {
+            text: I18n.t("channels.yours");
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            for channel in root.channels: ChannelCard {
+                channel: channel;
+                generate => { root.generate(channel.id); }
+                stop => { root.stop(channel.id); }
+                opened => { root.opened(channel.id); }
+            }
+
+            AddChannelTile {
+                width: 148px;
+                add => { root.add(); }
+            }
+        }
+    }
+}
+
 // ── the screen ───────────────────────────────────────────────────────────
 
 // The wide page: a desk's window, from 680px across to a 4K screen.
@@ -1763,6 +2079,8 @@ component WideHome inherits Rectangle {
     in property <int> sort;
     in property <bool> busy;
     in property <string> version;
+    /// The person's channels, as the row of their cards.
+    in property <[ChannelData]> channels;
 
     callback compose();
     callback open();
@@ -1773,6 +2091,14 @@ component WideHome inherits Rectangle {
     callback search-edited(query: string);
     callback sort-changed(sort: int);
     callback link(name: string);
+    /// A channel's Generate, on its own card; `id` is the channel's.
+    callback channel-generate(id: string);
+    /// The stop of the one press that is running.
+    callback channel-stop(id: string);
+    /// A channel's card was clicked: its sheet comes up.
+    callback channel-opened(id: string);
+    /// The tile that adds a channel.
+    callback channel-add();
 
     /// Between the panels, and between them and the window's edges.
     property <length> gutter: 12px;
@@ -1961,6 +2287,19 @@ component WideHome inherits Rectangle {
                     }
                 }
 
+                // The person's channels, over the projects: the things
+                // the app *makes* are above the things it has made. An
+                // app that has chosen nothing yet has no channels and
+                // no row - the first-run choice's overlay is up over all
+                // of this, and the row arrives with the choice's channel.
+                ChannelsRow {
+                    channels: root.channels;
+                    generate(id) => { root.channel-generate(id); }
+                    stop(id) => { root.channel-stop(id); }
+                    opened(id) => { root.channel-opened(id); }
+                    add => { root.channel-add(); }
+                }
+
                 Rectangle { height: root.recents-total == 0 ? 24px : 14px; }
 
                 if root.recents-total == 0: EmptyProjects { }
@@ -2005,6 +2344,8 @@ component NarrowHome inherits Rectangle {
     in property <string> query;
     in property <bool> busy;
     in property <string> version;
+    /// The person's channels, as the row of their cards.
+    in property <[ChannelData]> channels;
 
     callback compose();
     callback open();
@@ -2014,6 +2355,10 @@ component NarrowHome inherits Rectangle {
     callback forget-recent(path: string);
     callback search-edited(query: string);
     callback link(name: string);
+    callback channel-generate(id: string);
+    callback channel-stop(id: string);
+    callback channel-opened(id: string);
+    callback channel-add();
 
     property <length> pad: 16px;
     property <bool> searchable: root.recents-total > 8;
@@ -2107,6 +2452,19 @@ component NarrowHome inherits Rectangle {
             }
 
             Rectangle { height: 32px; }
+
+            // The channels, above the projects: the cards are narrower
+            // here, sharing the phone's width out between them, and the
+            // verb is where a thumb reaches.
+            ChannelsRow {
+                channels: root.channels;
+                generate(id) => { root.channel-generate(id); }
+                stop(id) => { root.channel-stop(id); }
+                opened(id) => { root.channel-opened(id); }
+                add => { root.channel-add(); }
+            }
+
+            Rectangle { height: 8px; }
 
             SectionHead {
                 height: 28px;
@@ -2634,6 +2992,10 @@ export component StartScreen inherits Rectangle {
     /// has landed - made, imported, or kept in the settings on a
     /// portable build.
     in property <OnboardingData> onboarding;
+    /// The person's channels, as the row of their cards under the
+    /// greeting - one card for each thing the app makes for them, and
+    /// the tile that adds another.
+    in property <[ChannelData]> channels;
 
     /// Put up the sheet a new project is described on.
     callback compose();
@@ -2661,6 +3023,17 @@ export component StartScreen inherits Rectangle {
     /// as they stand.
     callback onboarding-tune();
     callback onboarding-default();
+    /// A channel's Generate: the one press that picks a clip of the
+    /// channel's pool, fetches it, makes the project and writes the
+    /// video. `id` is the channel's.
+    callback channel-generate(id: string);
+    /// The stop of the one press that is running.
+    callback channel-stop(id: string);
+    /// A channel's card was clicked: the channel's sheet comes up - its
+    /// clips, the link that joins them, and its settings.
+    callback channel-opened(id: string);
+    /// The tile that adds a channel of a kind of the person's choosing.
+    callback channel-add();
 
     property <bool> narrow: root.width < 680px;
 
@@ -2676,6 +3049,7 @@ export component StartScreen inherits Rectangle {
         sort: root.sort;
         busy: root.busy;
         version: root.version;
+        channels: root.channels;
         compose => { root.compose(); }
         open => { root.open(); }
         import-capcut => { root.import-capcut(); }
@@ -2685,6 +3059,10 @@ export component StartScreen inherits Rectangle {
         search-edited(query) => { root.search-edited(query); }
         sort-changed(sort) => { root.sort-changed(sort); }
         link(name) => { root.link(name); }
+        channel-generate(id) => { root.channel-generate(id); }
+        channel-stop(id) => { root.channel-stop(id); }
+        channel-opened(id) => { root.channel-opened(id); }
+        channel-add => { root.channel-add(); }
     }
 
     if root.narrow: NarrowHome {
@@ -2695,6 +3073,7 @@ export component StartScreen inherits Rectangle {
         query: root.query;
         busy: root.busy;
         version: root.version;
+        channels: root.channels;
         compose => { root.compose(); }
         open => { root.open(); }
         import-capcut => { root.import-capcut(); }
@@ -2703,6 +3082,10 @@ export component StartScreen inherits Rectangle {
         forget-recent(path) => { root.forget-recent(path); }
         search-edited(query) => { root.search-edited(query); }
         link(name) => { root.link(name); }
+        channel-generate(id) => { root.channel-generate(id); }
+        channel-stop(id) => { root.channel-stop(id); }
+        channel-opened(id) => { root.channel-opened(id); }
+        channel-add => { root.channel-add(); }
     }
 
     // Declared last so it paints over whichever home is showing: the
@@ -3177,6 +3560,367 @@ export component NewProjectDialog inherits Modal {
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
+        }
+    }
+}
+
+// ── the channel's sheet ──────────────────────────────────────────────────
+
+// The channel, opened: its one verb - Generate, or where the running
+// press has got - the clips of its pool with the ones already made
+// marked, the form that joins a link to the pool, and the two verbs
+// that work on the channel itself: Tune, which opens the settings'
+// Production page on this channel's recipe, and Remove, which takes
+// the channel away and leaves its made videos where they are.
+//
+// Its parts are the launch screen's own - the plain field, the form
+// row, the ink-filled pill - like the new-project sheet beside it,
+// because it too is the launch screen's form and wears the launch
+// screen's clothes.
+export component ChannelDialog inherits Modal {
+    /// The channel's own state: name, line of life, the running press,
+    /// the notice, the new clip's drafts.
+    in property <ChannelSheetData> data;
+    /// The clips of the pool, with which are made.
+    in property <[SourceRowData]> sources;
+
+    /// The sheet's Generate, and the stop of the press that runs.
+    callback generate();
+    callback stop();
+    /// The form's Add: a name and a link, joined to the pool.
+    callback source-add(name: string, url: string);
+    /// The new clip's name and link, as typed and not yet added.
+    callback source-name-edited(name: string);
+    callback source-url-edited(url: string);
+    /// One of the pool's rows was taken out.
+    callback source-remove(id: string);
+    /// The settings open on this channel's recipe.
+    callback tune();
+    /// The channel goes, its made videos staying.
+    callback remove();
+
+    open: root.data.open;
+    title: root.data.name;
+    glyph: Glyph.play;
+    // Not while a press runs: the sheet is what the notice lands on.
+    dismissable: !root.data.generating;
+    surface-width: Math.min(560px, root.width - 32px);
+
+    VerticalLayout {
+        padding-left: root.width < 600px ? 18px : 26px;
+        padding-right: root.width < 600px ? 18px : 26px;
+        padding-top: 16px;
+        padding-bottom: 22px;
+
+        // The line of life, said once before anything: what the channel
+        // holds and what it has made of it.
+        Text {
+            text: root.data.count;
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+
+        if root.data.error != "": Text {
+            text: root.data.error;
+            color: Theme.danger;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+
+        // ── the verb, or where it has got ───────────────────────
+        if !root.data.generating: PillButton {
+            primary: true;
+            block: true;
+            glyph: Glyph.play;
+            label: I18n.t("channels.generate");
+            clicked => { root.generate(); }
+        }
+
+        if root.data.generating: VerticalLayout {
+            spacing: 6px;
+
+            Text {
+                text: root.data.stage == 0
+                    ? I18n.t("channels.fetching")
+                    : root.data.stage == 1
+                        ? I18n.t("channels.making")
+                        : I18n.t("channels.writing");
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+            }
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.launch-well;
+                clip: true;
+
+                Rectangle {
+                    width: parent.width * Math.max(0.0, Math.min(1.0, root.data.progress));
+                    height: parent.height;
+                    background: Theme.fg;
+                }
+            }
+
+            Button {
+                label: I18n.t("channels.stop");
+                glyph: Glyph.close;
+                ghost: true;
+                block: true;
+                clicked => { root.stop(); }
+            }
+        }
+
+        Rectangle { height: 10px; }
+
+        // ── the pool ────────────────────────────────────────────
+        // The clips the channel makes its videos of, each a row: its
+        // name, its link, a tick when a video of it has been made - the
+        // no-repeat rule, visible - and the take-it-out. The list
+        // scrolls when the pool outgrows the sheet.
+        FormRow {
+            label: I18n.upper("channels.clips");
+            stacked: true;
+
+            flick := Flickable {
+                width: parent.width;
+                height: Math.min(rows.preferred-height, 176px);
+                content-width: self.width;
+                content-height: Math.max(self.height, rows.preferred-height);
+                interactive: rows.preferred-height > self.height;
+
+                rows := VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: flick.width;
+                    height: self.preferred-height;
+                    spacing: 4px;
+
+                    if root.sources.length == 0: Text {
+                        text: I18n.t("channels.noClipsYet");
+                        color: Theme.fg-muted;
+                        font-size: Theme.fs;
+                        wrap: word-wrap;
+                    }
+
+                    for source in root.sources: Rectangle {
+                        height: row.preferred-height;
+                        border-radius: Theme.r;
+                        background: row.has-hover ? Theme.launch-field : Colors.transparent;
+
+                        row := HorizontalLayout {
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                if source.used: Icon {
+                                    glyph: Glyph.check;
+                                    size: 14px;
+                                    weight: 2.2;
+                                    tint: Theme.accent;
+                                }
+                                if !source.used: Rectangle { width: 14px; }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: source.name;
+                                    color: source.used ? Theme.fg-muted : Theme.fg;
+                                    font-size: Theme.fs;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: source.url;
+                                    color: Theme.fg-dim;
+                                    font-family: Theme.font-technical;
+                                    font-size: Theme.fs-sm;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    label: I18n.t("common.delete");
+                                    glyph: Glyph.trash;
+                                    ghost: true;
+                                    square: true;
+                                    clicked => { root.source-remove(source.id); }
+                                }
+                            }
+                        }
+
+                    }
+                }
+            }
+        }
+
+        // ── the form that joins a clip ──────────────────────────
+        FormRow {
+            label: I18n.upper("channels.addClip");
+            stacked: true;
+
+            VerticalLayout {
+                spacing: 8px;
+
+                PlainInput {
+                    text: root.data.source-name;
+                    placeholder: I18n.t("channels.clipName");
+                    size: Theme.fs;
+                    edited(text) => { root.source-name-edited(text); }
+                }
+
+                PlainInput {
+                    text: root.data.source-url;
+                    placeholder: I18n.t("channels.clipLink");
+                    size: Theme.fs;
+                    face: Theme.font-technical;
+                    edited(text) => { root.source-url-edited(text); }
+                    accepted => { root.source-add(root.data.source-name, root.data.source-url); }
+                }
+
+                PillButton {
+                    block: true;
+                    glyph: Glyph.plus;
+                    label: I18n.t("channels.addClip");
+                    enabled: root.data.source-url != "";
+                    clicked => { root.source-add(root.data.source-name, root.data.source-url); }
+                }
+            }
+        }
+
+        Rectangle { height: 10px; }
+
+        // ── the channel's own verbs ────────────────────────────
+        HorizontalLayout {
+            spacing: 12px;
+
+            Button {
+                label: I18n.t("channels.tune");
+                glyph: Glyph.settings;
+                clicked => { root.tune(); }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Button {
+                label: I18n.t("channels.remove");
+                glyph: Glyph.trash;
+                danger: true;
+                ghost: true;
+                clicked => { root.remove(); }
+            }
+        }
+    }
+}
+
+// ── the add-a-channel sheet ───────────────────────────────────────────────
+
+// A channel of the person's own making: one of the two kinds taken -
+// the same cards the first-run choice offers, the same marks - and a
+// name, opening on the kind's own words. The sheet is the launch
+// screen's, like the channel's is: the same cards, the same fields,
+// the same ink-filled verb.
+export component AddChannelDialog inherits Modal {
+    in property <ChannelAddData> data;
+
+    /// One of the two kinds was taken.
+    callback kind-chosen(index: int);
+    /// The name, as typed.
+    callback name-edited(name: string);
+    /// Make the channel.
+    callback create();
+
+    open: root.data.open;
+    title: I18n.t("channels.add");
+    glyph: Glyph.plus;
+    surface-width: Math.min(600px, root.width - 32px);
+
+    /// Too narrow for the two kinds side by side: they stack.
+    property <bool> narrow: root.width < 560px;
+
+    VerticalLayout {
+        padding-left: root.narrow ? 18px : 26px;
+        padding-right: root.narrow ? 18px : 26px;
+        padding-top: 16px;
+        padding-bottom: 22px;
+
+        Text {
+            text: I18n.t("channels.addNote");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+
+        // The two kinds, as the first-run choice offers them: the whole
+        // card is the verb. The kind taken is said by the name field's
+        // default and the line under it, rather than by a mark on the
+        // card - the card is taken, and the next thing is naming it.
+        if !root.narrow: HorizontalLayout {
+            spacing: 12px;
+
+            TypeCard {
+                kind: 0;
+                title: I18n.t("onboarding.greenScreen");
+                note: I18n.t("onboarding.greenScreenNote");
+                chosen(index) => { root.kind-chosen(index); }
+            }
+
+            TypeCard {
+                kind: 1;
+                title: I18n.t("onboarding.minecraftClips");
+                note: I18n.t("onboarding.minecraftClipsNote");
+                chosen(index) => { root.kind-chosen(index); }
+            }
+        }
+
+        if root.narrow: VerticalLayout {
+            spacing: 12px;
+
+            TypeCard {
+                kind: 0;
+                title: I18n.t("onboarding.greenScreen");
+                note: I18n.t("onboarding.greenScreenNote");
+                chosen(index) => { root.kind-chosen(index); }
+            }
+
+            TypeCard {
+                kind: 1;
+                title: I18n.t("onboarding.minecraftClips");
+                note: I18n.t("onboarding.minecraftClipsNote");
+                chosen(index) => { root.kind-chosen(index); }
+            }
+        }
+
+        FormRow {
+            label: I18n.upper("common.name");
+            stacked: root.narrow;
+
+            name-field := PlainInput {
+                text: root.data.name;
+                placeholder: I18n.t("channels.channelName");
+                edited(text) => { root.name-edited(text); }
+                accepted => { root.create(); }
+            }
+        }
+
+        if root.data.error != "": Text {
+            text: root.data.error;
+            color: Theme.danger;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+
+        PillButton {
+            primary: true;
+            block: true;
+            glyph: Glyph.plus;
+            label: I18n.t("channels.add");
+            enabled: root.data.name != "";
+            clicked => { root.create(); }
         }
     }
 }

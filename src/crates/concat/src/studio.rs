@@ -881,6 +881,10 @@ pub struct Models {
     pub seats: Rc<VecModel<SeatBox>>,
     pub dividers: Rc<VecModel<DockDivider>>,
     pub recents: Rc<VecModel<RecentProjectData>>,
+    /// The person's channels, as the launch screen's row of cards.
+    pub channels: Rc<VecModel<crate::ui::ChannelData>>,
+    /// The clips of the channel whose sheet is up, as the sheet lists them.
+    pub channel_sources: Rc<VecModel<crate::ui::SourceRowData>>,
     /// The Latin ones, for the Text page's Styles shelf.
     pub style_presets: Rc<VecModel<TextPresetData>>,
     /// The rest, by the writing they are for, for its Languages shelf.
@@ -971,6 +975,8 @@ impl Models {
             seats: Rc::new(VecModel::default()),
             dividers: Rc::new(VecModel::default()),
             recents: Rc::new(VecModel::default()),
+            channels: Rc::new(VecModel::default()),
+            channel_sources: Rc::new(VecModel::default()),
             style_presets: Rc::new(VecModel::default()),
             language_presets: Rc::new(VecModel::default()),
             font_families: Rc::new(VecModel::default()),
@@ -1056,7 +1062,7 @@ same_with_models! {
     same_transition_choice: crate::ui::TransitionChoiceData => options, values;
     same_key_row: crate::ui::KeyRowData => keys;
     same_export: crate::ui::ExportData => resolutions, rates, rate_details;
-    same_settings: crate::ui::SettingsData => shortcuts;
+    same_settings: crate::ui::SettingsData => shortcuts, production_channels;
     same_relink: crate::ui::RelinkData => items;
     same_start: crate::ui::StartData => rate_options;
     same_captions: crate::ui::CaptionsSheetData => sources;
@@ -2910,6 +2916,10 @@ fn retired_effects(doc: &Doc) -> Vec<String> {
 pub enum Confirm {
     /// Deleting a whole lane, and every clip on it.
     RemoveTrack { lane: LaneId },
+    /// Removing a channel: its pool and its recipe go with it; its made
+    /// videos stay, because they are the person's. `name` is said in the
+    /// question, `id` is what goes.
+    RemoveChannel { id: String, name: String },
     /// Exporting over a file that is already at `path`.
     ReplaceExport { path: String },
     /// Writing subtitles over a file at `path` that the save dialog never
@@ -3048,13 +3058,24 @@ impl Studio {
         // the database in use holds, or one the settings remember while no
         // database does. A portable build's folder is the database and
         // says so through its settings, so the choice is asked there too.
-        start.onboarding.needed = concat_host::database::within(&host.dirs.config)
+        let chosen = concat_host::database::within(&host.dirs.config)
             .and_then(|root| concat_host::database::content_of(&root))
-            .or(prefs
-                .content_type
-                .as_deref()
-                .and_then(concat_host::database::ContentType::from_name))
-            .is_none();
+            .or_else(|| {
+                prefs
+                    .content_type
+                    .as_deref()
+                    .and_then(concat_host::database::ContentType::from_name)
+            });
+        start.onboarding.needed = chosen.is_none();
+        // The first channel of the choice, when no channel was ever made:
+        // a database from before channels is given the one its choice
+        // says it makes, seeded from the kind's own recipe. A database
+        // that has channels keeps them; a launch still to choose keeps
+        // nothing - the choice's channel arrives with the choice.
+        if let Some(content) = chosen {
+            database::ensure_first_channel(&host.dirs, content);
+        }
+        start.channels_read(&host.dirs);
         crate::panes::start::offer_remembered_folder(&prefs, &start.location);
         let mut studio = Self {
             prefs,

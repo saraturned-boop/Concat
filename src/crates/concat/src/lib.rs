@@ -750,6 +750,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_seats(ModelRc::from(models.seats.clone()));
         editor.set_dividers(ModelRc::from(models.dividers.clone()));
         app.set_recents(ModelRc::from(models.recents.clone()));
+        app.set_channels(ModelRc::from(models.channels.clone()));
+        app.set_channel_sources(ModelRc::from(models.channel_sources.clone()));
         editor.set_style_presets(ModelRc::from(models.style_presets.clone()));
         editor.set_language_presets(ModelRc::from(models.language_presets.clone()));
         editor.set_font_families(ModelRc::from(models.font_families.clone()));
@@ -1056,13 +1058,100 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         state.handle(Msg::Start(StartMsg::OnboardingImport));
     }));
     // The follow-up's two answers. Tune opens the settings on their
-    // Production page - the recipe of the kind just chosen - and the
-    // overlay's own closing is the pane's, which knows the state.
+    // Production page - the recipe of the channel the choice made - and
+    // the overlay's own closing is the pane's, which knows the state.
     app.on_onboarding_tune(on_window!(|state| {
         state.handle(Msg::Start(StartMsg::OnboardingTune));
     }));
     app.on_onboarding_default(on_window!(|state| {
         state.handle(Msg::Start(StartMsg::OnboardingDefault));
+    }));
+
+    // ── the channels ──
+    // The one press, its stop, its stages as they happen, and its end.
+    app.on_channel_generate(on_window!(|state, id: SharedString| {
+        state.handle(Msg::Start(StartMsg::ChannelGenerate(id.to_string())));
+    }));
+    app.on_channel_stop(on_window!(|state, id: SharedString| {
+        state.handle(Msg::Start(StartMsg::ChannelGenerateCancel));
+    }));
+    // A channel's card, the channel's sheet, and the add-a-channel
+    // sheet: the three doors into a channel's own things.
+    app.on_channel_opened(on_window!(|state, id: SharedString| {
+        state.handle(Msg::Start(StartMsg::ChannelOpen(id.to_string())));
+    }));
+    app.on_channel_close(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::ChannelClose));
+    }));
+    app.on_channel_add_open(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::ChannelAddOpen));
+    }));
+    app.on_channel_add_close(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::ChannelAddClose));
+    }));
+    app.on_channel_add_kind(on_window!(|state, index: i32| {
+        state.handle(Msg::Start(StartMsg::ChannelAddKind(index)));
+    }));
+    app.on_channel_add_name(on_window!(|state, name: SharedString| {
+        state.handle(Msg::Start(StartMsg::ChannelAddName(name.to_string())));
+    }));
+    app.on_channel_add_create(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::ChannelAddCreate));
+    }));
+    // The sheet's own Generate and its stop: the same press the card's
+    // verb starts, by the sheet's door.
+    app.on_channel_generate_sheet(on_window!(|state| {
+        let id = state
+            .start
+            .channel_sheet
+            .as_ref()
+            .map(|sheet| sheet.channel.id.clone())
+            .unwrap_or_default();
+        state.handle(Msg::Start(StartMsg::ChannelGenerate(id)));
+    }));
+    app.on_channel_stop_sheet(on_window!(|state| {
+        state.handle(Msg::Start(StartMsg::ChannelGenerateCancel));
+    }));
+    // The pool: the link that joins it, the drafts of it, the clip
+    // taken out, and the channel's own two verbs - Tune and Remove.
+    app.on_channel_source_add(on_window!(
+        |state, name: SharedString, url: SharedString| {
+            state.handle(Msg::Start(StartMsg::ChannelSourceAdd {
+                name: name.to_string(),
+                url: url.to_string(),
+            }));
+        }
+    ));
+    app.on_channel_source_name_edited(on_window!(|state, name: SharedString| {
+        if let Some(sheet) = state.start.channel_sheet.as_mut() {
+            sheet.name_draft = name.to_string();
+        }
+    }));
+    app.on_channel_source_url_edited(on_window!(|state, url: SharedString| {
+        if let Some(sheet) = state.start.channel_sheet.as_mut() {
+            sheet.url_draft = url.to_string();
+        }
+    }));
+    app.on_channel_source_remove(on_window!(|state, id: SharedString| {
+        state.handle(Msg::Start(StartMsg::ChannelSourceRemove(id.to_string())));
+    }));
+    app.on_channel_tune(on_window!(|state| {
+        let id = state
+            .start
+            .channel_sheet
+            .as_ref()
+            .map(|sheet| sheet.channel.id.clone())
+            .unwrap_or_default();
+        state.handle(Msg::Start(StartMsg::ChannelTune(id)));
+    }));
+    app.on_channel_remove(on_window!(|state| {
+        let id = state
+            .start
+            .channel_sheet
+            .as_ref()
+            .map(|sheet| sheet.channel.id.clone())
+            .unwrap_or_default();
+        state.handle(Msg::Start(StartMsg::ChannelRemove(id)));
     }));
 
     // ── the workspace's arrangement ──
@@ -2673,6 +2762,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // Every control of it is one message and one save; the colour of a
     // text overlay is the one that arrives as a colour rather than as
     // bytes, and is turned into the bytes the recipe keeps here.
+    app.on_settings_production_channel_changed(on_window!(|state, index: i32| {
+        state.handle(Msg::Settings(SettingsMsg::ProductionChannelChosen(index)));
+    }));
     app.on_settings_production_framing_changed(on_window!(|state, index: i32| {
         state.handle(Msg::Settings(SettingsMsg::ProductionFramingChanged(index)));
     }));

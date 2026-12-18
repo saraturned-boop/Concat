@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 //! The production itself: a clip arrives, and the recipe the person
-//! tuned is applied to it, whole, making a finished project of it.
+//! tuned is applied to it, whole, making a finished project of it - and
+//! the one press that does everything: pick a clip of the channel's
+//! pool at random, fetch it, make the project, write the video.
 //!
 //! This is the core of the automation and the whole of its promise:
 //! nothing is asked at the moment a clip arrives - the recipe was the
@@ -15,14 +17,16 @@
 //! is a command: checked, undoable, one document, the same for the
 //! window and the phone and the agents.
 //!
-//! The caller is the fetcher of the content - the Drive picker for
-//! the green-screen kind, the Twitch reader for the Minecraft kind,
-//! whichever arrives - and all it owns is two things: the clip's
-//! path, and where the made project goes. It hands those over and the
-//! segment exists: a project saved on the disk, ready for the app's
-//! own export the way any project is exported. The engine's part of
-//! the automation ends at the saved project; rendering is a job the
-//! app already runs, and this does not build a second one.
+//! [`produce`] is the half a fetcher hands a clip to; [`generate`] is
+//! the whole of one press on a channel: the pick and the no-repeat
+//! record behind it, the fetch of the link into the channel's library,
+//! the project made and saved in the channel's own segments folder,
+//! and the video written beside it - the export the app already runs,
+//! out of process the way the window's own exports are, so a driver
+//! that dies costs the export its one try and not the editor. The
+//! clip is written down as made the moment its project exists, so no
+//! press ever makes a video of a clip the channel has already
+//! published - the one rule the pick stands on.
 //!
 //! What a clip brings that the recipe does not say - its length, its
 //! own sound, its rate - is read, not asked: the probe that the bin's
@@ -34,37 +38,123 @@
 //! segment is made of what is there, the way a project whose file went
 //! missing opens with its media offline rather than refusing to open.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
+use concat_core::Halt;
 use concat_doc::commands::{Command, Edge, Framing, KeyProperty};
 use concat_doc::model::{Background, Color, Ease, ItemId, MediaId, SequenceId, Title};
 use concat_doc::{Tick, TickDur, TickLen};
 
-use crate::database::ContentType;
 use crate::dirs::AppDirs;
+use crate::export::{self, ColorRange, ExportSpec, RateMode, VideoCodec};
 use crate::media;
 use crate::projects;
-use crate::recipe::{AssetKind, Recipe};
+use crate::recipe::{AssetKind, Recipe, Scope};
 use crate::session::Session;
 
-/// The rate every produced segment runs at: 30 a second, the rate the
-/// Shorts platforms themselves run at and the rate a default project
-/// of this app opens on. The recipe does not carry a rate because a
-/// kind does not have one - a clip does, and the clip's own rate is
-/// what it is re-timed off in the document the way any clip is.
-const RATE: (i64, i64) = (30, 1);
+/// The rate a produced segment runs at when neither the clip nor the
+/// recipe says one: 30 a second, the rate the Shorts platforms
+/// themselves run at and the rate a default project of this app opens
+/// on. A clip that has a rate of its own and no frame imposed on it
+/// runs at its own, which is most of what "as the clip is" is; a
+/// recipe that imposes a frame says nothing about the rate, and the
+/// clip is re-timed to this one the way any clip is.
+const RATE: (u32, u32) = (30, 1);
+
+/// The frame a segment is made in when the clip carries no picture of
+/// its own to take one from: an audio-only source, a stream the probe
+/// could not read. The Shorts shape, because the automation's frame
+/// is the shorts' - and because this is the fallback, never a choice.
+const FALLBACK_FRAME: (u32, u32) = (1080, 1920);
+
+/// One press on a channel's Generate, and everything it made.
+#[derive(Clone, Debug)]
+pub struct Made {
+    /// The clip the pick chose - named so the caller can say which clip
+    /// the video was made of.
+    pub source: crate::sources::Source,
+    /// The project the recipe made of the clip, saved in the channel's
+    /// own segments folder: openable, editable, exportable again the
+    /// way any project is.
+    pub project: projects::ProjectInfo,
+    /// The written video, beside the project it came from.
+    pub video: PathBuf,
+}
+
+/// Why one press did not make a video. The words for these are the
+/// window's, in the language chosen; what each variant carries is what
+/// those words need to say.
+#[derive(Clone, Debug)]
+pub enum Fault {
+    /// The person stopped it. Nothing is said - the person knows.
+    Cancelled,
+    /// The channel's pool holds no clips at all: the links were never
+    /// listed. The thing to do is add them, and the words say that.
+    NoSources,
+    /// Every clip of the pool has been made already - `made` videos
+    /// stand behind this - and no clip is ever made twice. The thing to
+    /// do is add more clips, and the words say that.
+    Exhausted {
+        /// How many videos the channel has made.
+        made: usize,
+    },
+    /// The pool or the no-repeat record would not read, with its
+    /// reason: a pick is not made on a guess, because a guessed-empty
+    /// record is how a made clip is made twice.
+    Pool(String),
+    /// The clip's link did not come, with the reason the network gave.
+    Fetch(String),
+    /// The project would not be made, with its reason.
+    Make(String),
+    /// The video would not write, with its reason - and the project
+    /// was made, and is carried: it is on the disk, openable, and the
+    /// person has lost a video's writing, not a video.
+    Export {
+        /// The project that was made before the writing failed.
+        project: projects::ProjectInfo,
+        /// Why the writing failed.
+        why: String,
+    },
+}
+
+/// Where one press has got, as it goes: the fetch says its bytes, and
+/// the export says its frames. The window says each in the language
+/// chosen; the making is one instant and says nothing.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    /// The clip is coming over the network: bytes of the whole.
+    Fetching {
+        /// Bytes landed.
+        received: u64,
+        /// Bytes in all, when the server said.
+        total: u64,
+    },
+    /// The project is being made and saved - one instant of it.
+    Making,
+    /// The video is being written: frames of the whole.
+    Exporting {
+        /// Frames drawn.
+        frame: i64,
+        /// Frames in all.
+        total: i64,
+    },
+}
 
 /// Produces one segment: the project it makes of `clip` under the
-/// recipe of the `content` kind, made in `location` under `name` and
-/// saved, with its path answered back for the caller to export or to
-/// open.
+/// recipe of the `scope` - a channel's own, as Generate does, or the
+/// kind's, as the seed a channel started from - made in `location`
+/// under `name` and saved, with its path answered back for the caller
+/// to export or to open.
 ///
-/// The project is made at the recipe's own shape and rate and black
-/// behind - the shape the recipe carries, because a kind's shape is
-/// the recipe's one fact that is not a choice. The clip is placed at
-/// the start of the timeline on the lane the app's own placing picks,
-/// and the background is either a still from the bin behind everything
-/// or a clip of its own on the lowest lane, so a moving background is
+/// The project is made at the recipe's own shape and rate, or at the
+/// clip's own when the recipe imposes none (a width or a height of
+/// zero - see the recipe's docs for the rule), with black behind - the
+/// shape the recipe carries, because a channel's shape is the recipe's
+/// one fact that is not a choice. The clip is placed at the start of
+/// the timeline on the lane the app's own placing picks, and the
+/// background is either a still from the bin behind everything or a
+/// clip of its own on the lowest lane, so a moving background is
 /// behind the moving subject and not behind the still the command
 /// would need. The words go over everything, each the whole length of
 /// the segment; the music goes under at its volume, trimmed to the
@@ -72,27 +162,47 @@ const RATE: (i64, i64) = (30, 1);
 /// effects go on as layer clips over the whole span.
 pub fn produce(
     dirs: &AppDirs,
-    content: ContentType,
+    scope: &Scope,
     clip: &Path,
     location: &str,
     name: &str,
 ) -> Result<projects::ProjectInfo, String> {
-    let recipe = Recipe::load(dirs, content.as_str())?;
-    let info = projects::create(
-        location,
-        name,
-        recipe.width,
-        recipe.height,
-        RATE.0,
-        RATE.1,
-        [0, 0, 0, 255],
-    )?;
+    let recipe = Recipe::load(dirs, scope)?;
+    // The probe is the bin's own: a fetched clip and a dropped clip are
+    // the same thing to the engine. It is run once, here, because the
+    // frame the project opens on is the clip's own when the recipe
+    // imposes none - and a clip that will not probe is an error to the
+    // caller, not an empty project saved over quietly: a fetched clip
+    // that will not open is a fault a person must hear.
+    let summary = media::probe(&clip.to_string_lossy())?;
+    let media = summary.to_new_media();
+    let (width, height) = if recipe.width == 0 || recipe.height == 0 {
+        media
+            .size
+            .map(|size| (size.width.get(), size.height.get()))
+            .unwrap_or(FALLBACK_FRAME)
+    } else {
+        (recipe.width, recipe.height)
+    };
+    // The clip's own rate when the recipe imposes no frame on it -
+    // "as the clip is" runs at the clip's own pace, and a 60fps clip
+    // stays one - and the app's own rate when it does, or when the
+    // clip has no rate to keep (a still, a stream that said none).
+    let (num, den) = if recipe.width == 0 || recipe.height == 0 {
+        media
+            .rate
+            .map(|rate| (rate.num(), rate.den()))
+            .unwrap_or(RATE)
+    } else {
+        RATE
+    };
+    let (num, den) = (i64::from(num), i64::from(den));
+    let info = projects::create(location, name, width, height, num, den, [0, 0, 0, 255])?;
     let mut session = Session::open_info(&info)?;
-    produce_within(&mut session, dirs, content, &recipe, clip);
+    produce_within(&mut session, dirs, scope, &recipe, media);
     session.save(None)?;
     log::info!(
-        "automate: a segment of {} made as the project {} at {}",
-        content.as_str(),
+        "automate: a segment made as the project {} at {}",
         info.name,
         info.path
     );
@@ -101,33 +211,23 @@ pub fn produce(
 
 /// Applies the recipe to `clip` inside a session that is already open:
 /// the whole of [`produce`] after the project is made and before it is
-/// saved. Its own function because the fetchers that arrive will use
-/// it too - a clip added to a project the person already has is the
-/// same application of the same recipe - and because the test drives
-/// it on a session it made itself, on the pattern the export tests
-/// drive the session directly.
+/// saved. Its own function because the test drives it on a session it
+/// made itself, on the pattern the export tests drive the session
+/// directly.
 ///
 /// Every fault here is said in the log rather than answered as an
-/// error: a segment is made of what is there. The clip itself failing
-/// to probe is the one fault the caller is told of, because it is the
-/// one that says nothing was made at all; everything after it is
-/// placement, and a placement that cannot be made is skipped with its
-/// reason, the project whole around what could be.
+/// error: a segment is made of what is there. The clip's own probe was
+/// the one fault answered to the caller, and it was answered before
+/// the project was made; everything after it is placement, and a
+/// placement that cannot be made is skipped with its reason, the
+/// project whole around what could be.
 fn produce_within(
     session: &mut Session,
     dirs: &AppDirs,
-    content: ContentType,
+    scope: &Scope,
     recipe: &Recipe,
-    clip: &Path,
+    media: concat_doc::model::Media,
 ) {
-    let Ok(summary) = media::probe(&clip.to_string_lossy()) else {
-        log::warn!(
-            "automate: {} did not probe; the segment was not made of it",
-            clip.display()
-        );
-        return;
-    };
-    let media = summary.to_new_media();
     let length = media.length;
     let span = length.unwrap_or(TickLen::ONE);
     // A moving background goes on the timeline *first* - the stack
@@ -135,7 +235,7 @@ fn produce_within(
     // holds the lowest lane - so the subject lands above it whatever
     // either's length. A still behind everything is the sequence's
     // own background and cares nothing for order.
-    let background = place_background(session, dirs, content, recipe, session.showing());
+    let background = place_background(session, dirs, scope, recipe, session.showing());
     let Some(clip_item) = add_clip(session, media) else {
         return;
     };
@@ -144,7 +244,7 @@ fn produce_within(
         trim_background(session, background, span);
     }
     place_texts(session, recipe, span);
-    place_music(session, dirs, content, recipe, span);
+    place_music(session, dirs, scope, recipe, span);
     place_effects(session, recipe, span);
 }
 
@@ -232,12 +332,12 @@ fn place_clip(session: &mut Session, item: ItemId, recipe: &Recipe) {
 fn place_background(
     session: &mut Session,
     dirs: &AppDirs,
-    content: ContentType,
+    scope: &Scope,
     recipe: &Recipe,
     sequence: Option<SequenceId>,
 ) -> Option<PlacedBackground> {
     let background = recipe.background.as_ref()?;
-    let path = Recipe::asset_path(dirs, content.as_str(), background);
+    let path = Recipe::asset_path(dirs, scope, background);
     if !path.is_file() {
         log::warn!(
             "automate: the background {} is not there; the default frame shows",
@@ -386,14 +486,14 @@ fn place_texts(session: &mut Session, recipe: &Recipe, span: TickLen) {
 fn place_music(
     session: &mut Session,
     dirs: &AppDirs,
-    content: ContentType,
+    scope: &Scope,
     recipe: &Recipe,
     span: TickLen,
 ) {
     let Some(music) = recipe.music.as_ref() else {
         return;
     };
-    let path = Recipe::asset_path(dirs, content.as_str(), music);
+    let path = Recipe::asset_path(dirs, scope, music);
     if !path.is_file() {
         log::warn!(
             "automate: the music {} is not there; the segment has no music",
@@ -498,4 +598,209 @@ fn catalogue_holds(package: &str) -> bool {
             .of_kind(kind)
             .any(|held| held.id() == package)
     })
+}
+
+/// The one press: a clip of the channel's pool picked at random from
+/// the ones not yet made, fetched into the channel's library, made into
+/// a project under the channel's own recipe, and written as a video
+/// beside it. See the module docs for the whole shape of it; see
+/// [`crate::sources`] for the pick and the no-repeat record it stands
+/// on.
+///
+/// The project is remembered in the app's recents as any opened one
+/// is, so it is on the launch screen the moment it is made. The clip
+/// is written down as made the moment its project exists: a video
+/// whose writing fails has already spent its clip, by the owner's own
+/// rule - the project is on the disk and the person has it, and no
+/// second press would be a second video of a clip the channel has
+/// already published. `progress` is called on the way (see [`Step`]),
+/// and setting `cancel` stops it wherever it is, with
+/// [`Fault::Cancelled`] and nothing said.
+pub fn generate(
+    dirs: &AppDirs,
+    channel: &crate::channel::Channel,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Step),
+) -> Result<Made, Fault> {
+    let source = match crate::sources::pick(dirs, channel).map_err(Fault::Pool)? {
+        crate::sources::Pick::One(source) => source,
+        crate::sources::Pick::Empty => return Err(Fault::NoSources),
+        crate::sources::Pick::Exhausted { made } => {
+            return Err(Fault::Exhausted { made });
+        }
+    };
+    let clip = crate::sources::fetch(dirs, channel, &source, cancel, &mut |received, total| {
+        progress(Step::Fetching { received, total });
+    })
+    .map_err(|halt| match halt {
+        Halt::Cancelled => Fault::Cancelled,
+        Halt::Failed(why) => Fault::Fetch(why),
+    })?;
+    progress(Step::Making);
+    let folder = crate::channel::segments(dirs, channel);
+    let location = folder.to_string_lossy().into_owned();
+    let name = free_name(Path::new(&location), &source.name);
+    let project = produce(dirs, &Scope::Channel(channel), &clip, &location, &name)
+        .map_err(Fault::Make)?;
+    // The project exists: the clip is spent, whatever the writing of
+    // the video below does, and the person's made project is on the
+    // launch screen as any project is.
+    if let Err(said) = crate::sources::mark_used(dirs, channel, &source) {
+        log::warn!(
+            "sources: {} could not be written down as made: {said}; the next press may say it again",
+            source.name
+        );
+    }
+    if let Err(said) = projects::remember(&dirs.config, &project) {
+        log::warn!("automate: {} could not be remembered: {said}", project.name);
+    }
+    let video = export_made(dirs, &project, cancel, &mut |frame, total| {
+        progress(Step::Exporting { frame, total });
+    })
+    .map_err(|halt| match halt {
+        Halt::Cancelled => Fault::Cancelled,
+        Halt::Failed(why) => Fault::Export {
+            project: project.clone(),
+            why,
+        },
+    })?;
+    log::info!(
+        "automate: the video of {} written at {}",
+        source.name,
+        video.display()
+    );
+    Ok(Made {
+        source,
+        project,
+        video,
+    })
+}
+
+/// The video of a made project, written beside its folder: the export
+/// the app itself runs, at the project's own frame and rate, H.264 at
+/// the export page's own constant - the shape every platform and every
+/// player takes, which is what a video made to be published is for.
+///
+/// The export goes to a process of its own when one can serve it, the
+/// way the window's own exports do (see `export_apart`): a driver or
+/// encoder that dies there costs the export its one try, drawn again
+/// on the CPU, and never the app. Where no worker can be started - a
+/// sandbox that forbids it, or `CONCAT_EXPORT_IN_PROCESS`, set for a
+/// debugger - it runs here in this process, titles painted and edit
+/// flattened the way the window's fallback does.
+fn export_made(
+    dirs: &AppDirs,
+    project: &projects::ProjectInfo,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(i64, i64),
+) -> Result<PathBuf, Halt> {
+    let session = Session::open_info(project).map_err(Halt::Failed)?;
+    let document = session.document();
+    let project_dir = PathBuf::from(session.path());
+    // The project's own frame and rate - the recipe's, which made it.
+    let showing = session.showing();
+    let (width, height, num, den) = showing
+        .and_then(|sequence| document.sequences.get(sequence))
+        .map(|sequence| {
+            (
+                sequence.frame.width.get(),
+                sequence.frame.height.get(),
+                i64::from(sequence.frame.rate.num()),
+                i64::from(sequence.frame.rate.den()),
+            )
+        })
+        .unwrap_or((
+            FALLBACK_FRAME.0,
+            FALLBACK_FRAME.1,
+            i64::from(RATE.0),
+            i64::from(RATE.1),
+        ));
+    // The video beside the project's own folder, named as the project
+    // is, so the folder and the file that came of it read as a pair.
+    let folder = Path::new(&project.path);
+    let name = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".to_owned());
+    let video = folder
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{name}.mp4"));
+    let spec = ExportSpec {
+        output: video.to_string_lossy().into_owned(),
+        // The export page's own constant, spelled here because it lives
+        // in the window and the automation is the engine's: the
+        // quality every export of this app opens on.
+        crf: 20,
+        preset: "veryfast".to_owned(),
+        codec: VideoCodec::H264,
+        ten_bit: false,
+        rate_mode: RateMode::Average,
+        bitrate_kbps: 0,
+        color_range: ColorRange::Limited,
+        hdr: false,
+    };
+    // The worker first, as the window's own exports are: the same
+    // order, its packages, its encoders, and a death in it costing
+    // one try rather than the process. Where none starts, the export
+    // runs here as the window's fallback does.
+    if std::env::var_os("CONCAT_EXPORT_IN_PROCESS").is_none()
+        && let Ok(program) = std::env::current_exe()
+    {
+        let order = crate::export_apart::Order::new(
+            &document,
+            project_dir.clone(),
+            &spec,
+            width,
+            height,
+            num,
+            den,
+        );
+        // The reader pool's idle decoders let go first: the worker's
+        // own need the sessions the chip has few of.
+        crate::scheduler().pool().close_idle(std::time::Duration::ZERO);
+        if let Some(result) =
+            crate::export_apart::run(&program, &order, cancel, &mut |step| {
+                progress(step.frame, step.total);
+            })
+        {
+            return result.map(|_| video);
+        }
+    }
+    // Here in this process: the titles painted at the export's own
+    // frame, the edit flattened, and the render on a device of its
+    // own (the export's `run`, which opens what it can).
+    let titles = crate::titles::Titles::new(dirs);
+    let Some(titles) = titles.clips_unless(&document, width, height, cancel) else {
+        return Err(Halt::Cancelled);
+    };
+    let titles = titles.into_iter().map(|title| title.clip).collect();
+    let request = export::request_for(&document, &project_dir, &spec, titles);
+    export::run(&request, cancel, &mut |step| {
+        progress(step.frame, step.total);
+    })
+    .map(|_| video)
+}
+
+/// The name a made project takes in the channel's segments folder: the
+/// clip's own name, and past the projects already there - `The moment`
+/// is `The moment 2` when the first is still on the disk from a press
+/// that went no further than the project. The pattern the new-project
+/// sheet's own free name is, on the engine's side of it, because here
+/// it is the engine that is naming.
+fn free_name(folder: &Path, wanted: &str) -> String {
+    let stem = projects::folder_name(wanted);
+    for attempt in 1..=100u32 {
+        let candidate = if attempt == 1 {
+            stem.clone()
+        } else {
+            format!("{stem} {attempt}")
+        };
+        if !projects::is_project(&folder.join(projects::folder_name(&candidate))) {
+            return candidate;
+        }
+    }
+    // A hundred projects of one name: entropy settles it, because a
+    // name is not worth more of the person's time than that.
+    format!("{stem} {:x}", crate::channel::entropy())
 }

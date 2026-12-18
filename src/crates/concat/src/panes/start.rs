@@ -2,20 +2,31 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
 //! The launch screen's sheet: a new project's name, place, shape, size
-//! and rate, the verb that opens one that already exists, and the project
-//! grid's own two verbs.
+//! and rate, the verb that opens one that already exists, the project
+//! grid's own two verbs - and the person's channels, the row of them
+//! under the greeting, the sheet of the one that was clicked, and the
+//! press of Generate that turns a clip of its pool into a video.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use concat_host::automate;
+use concat_host::channel::{self, Channel};
 use concat_host::database::{self, ContentType};
 use concat_host::projects;
+use concat_host::sources;
 
+use crate::host::{on_ui, spawn_long};
 use crate::i18n::{t, tf};
 use crate::platform;
 use crate::studio::{
     ASPECTS, RATES, SIZES, Studio, custom_frame, custom_rate, fps_of, frame_size, home_folder,
 };
-use crate::ui::{OnboardingData, StartData};
+use crate::ui::{
+    ChannelAddData, ChannelData, ChannelSheetData, OnboardingData, SourceRowData, StartData,
+};
 
 /// Everything that can happen to the launch screen's sheet.
 #[derive(Clone, Debug)]
@@ -89,6 +100,46 @@ pub enum StartMsg {
     /// The follow-up's other answer: the defaults are taken as they
     /// stand, and the first run is done.
     OnboardingDefault,
+    /// A channel's Generate was pressed: the one press - a clip of the
+    /// channel's pool picked at random, fetched, made into a project,
+    /// written as a video. `id` is the channel's.
+    ChannelGenerate(String),
+    /// The stop of the press that is running.
+    ChannelGenerateCancel,
+    /// The running press said where it has got.
+    ChannelStep(automate::Step),
+    /// The running press ended, however it ended.
+    ChannelFinished {
+        result: Result<automate::Made, automate::Fault>,
+    },
+    /// A channel's card was clicked: the channel's sheet comes up -
+    /// the clips of its pool, the link that joins it, its own verbs.
+    ChannelOpen(String),
+    /// The channel's sheet goes down.
+    ChannelClose,
+    /// The sheet's form: a clip's name and link, joined to the pool.
+    ChannelSourceAdd {
+        name: String,
+        url: String,
+    },
+    /// One of the pool's rows was taken out.
+    ChannelSourceRemove(String),
+    /// The sheet's Tune: the settings open on the Production page, on
+    /// this channel's recipe.
+    ChannelTune(String),
+    /// The channel goes, its made videos staying where they are. The
+    /// confirmation sheet asks first.
+    ChannelRemove(String),
+    /// The add-a-channel tile: the sheet comes up.
+    ChannelAddOpen,
+    /// The sheet's kind choice: 0 the green-screen, 1 the Minecraft.
+    ChannelAddKind(i32),
+    /// The sheet's name, as typed.
+    ChannelAddName(String),
+    /// The sheet's Create.
+    ChannelAddCreate,
+    /// The add-a-channel sheet goes down.
+    ChannelAddClose,
 }
 
 /// The projects in the order they were last opened, newest first.
@@ -250,6 +301,83 @@ pub struct StartPane {
     pub dropped: Vec<PathBuf>,
     /// The first-run choice, in the middle of the screen; see [`Onboarding`].
     pub onboarding: Onboarding,
+    /// The person's channels, read at the launch and re-read whenever one
+    /// is made, removed, or generates; see `channel.rs` in the engine for
+    /// what a channel is.
+    pub channels: Vec<Channel>,
+    /// The clips and the made clips of each channel, read alongside the
+    /// registry: reading every pool on every publish would be IO on the
+    /// window's thread for numbers that change only when a channel does.
+    pub counts: HashMap<String, (usize, usize)>,
+    /// The channel whose sheet is up: its clips, the form that joins
+    /// another, and the notice of the last thing that did not take.
+    pub channel_sheet: Option<ChannelSheet>,
+    /// The one press at a time, and where it has got. One, not a map: two
+    /// presses at once would fetch two clips and write two videos in one
+    /// folder, and the one-at-a-time rule is the simpler thing to say.
+    pub generating: Option<Generation>,
+    /// The add-a-channel sheet.
+    pub channel_add: ChannelAdd,
+}
+
+/// The channel whose sheet is up, and everything the sheet shows of it.
+#[derive(Default)]
+pub struct ChannelSheet {
+    /// The channel itself.
+    pub channel: Channel,
+    /// The clips of its pool, with which are made.
+    pub sources: Vec<SourceRow>,
+    /// The new clip's name and link, as typed and not yet joined.
+    pub name_draft: String,
+    pub url_draft: String,
+    /// Non-empty: the notice under the verbs.
+    pub error: String,
+}
+
+/// One clip of the pool, as the sheet's list holds it: the clip, and
+/// whether a video of it has been made already - the no-repeat rule,
+/// visible on the row.
+#[derive(Clone)]
+pub struct SourceRow {
+    /// The clip itself.
+    pub source: sources::Source,
+    /// A video of it has been made.
+    pub used: bool,
+}
+
+/// The one press at a time, and where it has got.
+pub struct Generation {
+    /// The channel being made a video of.
+    pub channel: Channel,
+    /// 0 fetching the clip, 1 making the project, 2 writing the video.
+    pub stage: u8,
+    /// 0 to 1 of the stage - bytes of the whole, frames of the whole.
+    pub fraction: f32,
+    /// The press's stop, asked by the card or the sheet that started it.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// The add-a-channel sheet: the kind taken and the name as typed.
+pub struct ChannelAdd {
+    /// The sheet is up.
+    pub open: bool,
+    /// The kind the new channel makes.
+    pub kind: ContentType,
+    /// The name, as typed; it opens on the kind's own words.
+    pub name: String,
+    /// Non-empty: the notice under the form.
+    pub error: String,
+}
+
+impl Default for ChannelAdd {
+    fn default() -> Self {
+        Self {
+            open: false,
+            kind: ContentType::GreenScreen,
+            name: String::new(),
+            error: String::new(),
+        }
+    }
 }
 
 impl Default for StartPane {
@@ -273,6 +401,11 @@ impl Default for StartPane {
             sort: SORT_RECENT,
             dropped: Vec::new(),
             onboarding: Onboarding::default(),
+            channels: Vec::new(),
+            counts: HashMap::new(),
+            channel_sheet: None,
+            generating: None,
+            channel_add: ChannelAdd::default(),
         }
     }
 }
@@ -356,6 +489,52 @@ fn first_free_untitled(taken: impl Fn(&str) -> bool) -> String {
         .chain((2u32..).map(|count| format!("{word} {count}")))
         .find(|name| !taken(&projects::folder_name(name)))
         .expect("the numbers do not run out")
+}
+
+/// The rows of the pool as the sheet holds them: the clip, and whether a
+/// video of it has been made already - the no-repeat rule, visible on
+/// every row.
+fn rows_of(pool: &[sources::Source], history: &[String]) -> Vec<SourceRow> {
+    pool.iter()
+        .map(|source| SourceRow {
+            used: history.iter().any(|id| id == &source.id),
+            source: source.clone(),
+        })
+        .collect()
+}
+
+/// `done` of `all`, as a share the progress bars can hold. Nothing
+/// known of the whole is no share at all, rather than a guess at one.
+fn share(done: u64, all: u64) -> f32 {
+    u32::try_from(all)
+        .ok()
+        .filter(|all| *all > 0)
+        .and_then(|all| {
+            let share = done as f64 / f64::from(all);
+            (share >= 0.0 && share <= 1.0).then_some(share as f32)
+        })
+        .unwrap_or(0.0)
+}
+
+/// A channel's one line of life, in the language chosen: how many clips
+/// its pool holds, and how many videos it has made of them. A pool with
+/// nothing in it says what the person is waiting to do.
+fn count_line(clips: usize, made: usize) -> slint::SharedString {
+    if clips == 0 {
+        t("channels.noClips").into()
+    } else {
+        tf("channels.countLine", &[&clips.to_string(), &made.to_string()]).into()
+    }
+}
+
+/// The kind's own words, as the add-a-channel sheet and the first
+/// channel of the choice name a channel of the kind: the same words the
+/// first-run choice's cards carry.
+fn kind_words(kind: ContentType) -> String {
+    match kind {
+        ContentType::GreenScreen => t("onboarding.greenScreen"),
+        ContentType::Minecraft => t("onboarding.minecraftClips"),
+    }
 }
 
 impl StartPane {
@@ -581,6 +760,219 @@ impl StartPane {
             StartMsg::OnboardingDefault => {
                 self.onboarding = Default::default();
             }
+
+            // ── the channels ──────────────────────────────────────────
+            // The one press: a clip of the channel's pool picked at
+            // random from the ones not yet made, fetched, made into a
+            // project, and written as a video. Runs on the scheduler's
+            // long lane; the card says where it has got as it goes.
+            StartMsg::ChannelGenerate(id) => self.channel_generate(&id, studio),
+            // The stop of the press that is running: it says so when it
+            // stops, and nothing is said - the person asked.
+            StartMsg::ChannelGenerateCancel => {
+                if let Some(run) = &self.generating {
+                    run.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            // A running press said where it has got: the card and the
+            // sheet hold the stage and its share.
+            StartMsg::ChannelStep(step) => {
+                if let Some(run) = &mut self.generating {
+                    match step {
+                        automate::Step::Fetching { received, total } => {
+                            run.stage = 0;
+                            run.fraction = share(received, total);
+                        }
+                        automate::Step::Making => {
+                            run.stage = 1;
+                            run.fraction = 0.0;
+                        }
+                        automate::Step::Exporting { frame, total } => {
+                            run.stage = 2;
+                            run.fraction = share(frame.max(0) as u64, total.max(0) as u64);
+                        }
+                    }
+                }
+            }
+            // The press ended, however it ended: the outcome said in the
+            // interface's language, the counts and the recents read
+            // again - a made project is in the list like any other.
+            StartMsg::ChannelFinished { result } => {
+                let channel = self.generating.as_ref().map(|run| run.channel.clone());
+                self.generating = None;
+                let name = channel
+                    .as_ref()
+                    .map(|channel| channel.name.as_str())
+                    .unwrap_or_default();
+                match result {
+                    Ok(made) => studio.notify(
+                        &tf("channels.videoMade", &[&made.source.name, &made.video.to_string_lossy()]),
+                        false,
+                    ),
+                    // The person stopped it, and knows: nothing is said.
+                    Err(automate::Fault::Cancelled) => {
+                        log::info!("channels: the press on {name} was stopped");
+                    }
+                    Err(automate::Fault::NoSources) => {
+                        studio.notify(&t("channels.noClips"), true);
+                    }
+                    Err(automate::Fault::Exhausted { made }) => {
+                        studio.notify(&tf("channels.allMade", &[&made.to_string()]), true);
+                    }
+                    Err(automate::Fault::Pool(said)) => studio.notify(&said, true),
+                    Err(automate::Fault::Fetch(why)) => {
+                        studio.notify(&tf("channels.wouldNotFetch", &[&why]), true);
+                    }
+                    Err(automate::Fault::Make(why)) => {
+                        studio.notify(&tf("channels.wouldNotMake", &[&why]), true);
+                    }
+                    // The project was made - and is in the recents, and
+                    // on the disk - and only the writing of the video
+                    // failed; both facts are said.
+                    Err(automate::Fault::Export { why, .. }) => {
+                        studio.notify(&tf("channels.wouldNotExport", &[&why]), true);
+                    }
+                }
+                self.channels_read(&studio.host.dirs);
+                studio.recents = projects::recents(&studio.host.dirs.config);
+            }
+            // A channel's card: its sheet comes up, with the clips of its
+            // pool read for it. A pool that will not read is the sheet's
+            // own notice, and the sheet is up with nothing in it.
+            StartMsg::ChannelOpen(id) => {
+                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned()
+                else {
+                    return;
+                };
+                let mut sheet = ChannelSheet {
+                    channel: channel.clone(),
+                    ..Default::default()
+                };
+                let read = sources::list(&studio.host.dirs, &channel).and_then(|pool| {
+                    sources::used(&studio.host.dirs, &channel)
+                        .map(|history| (pool, history))
+                });
+                match read {
+                    Ok((pool, history)) => sheet.sources = rows_of(&pool, &history),
+                    Err(said) => sheet.error = said,
+                }
+                self.channel_sheet = Some(sheet);
+            }
+            StartMsg::ChannelClose => self.channel_sheet = None,
+            // The form's Add: a clip's name and link joined to the
+            // channel's pool, on the disk before the sheet shows it.
+            StartMsg::ChannelSourceAdd { name, url } => {
+                let Some(channel) =
+                    self.channel_sheet.as_ref().map(|sheet| sheet.channel.clone())
+                else {
+                    return;
+                };
+                match sources::add(&studio.host.dirs, &channel, &name, &url) {
+                    Ok(_) => {
+                        self.sheet_reread(&studio.host.dirs);
+                        self.channels_read(&studio.host.dirs);
+                    }
+                    Err(said) => {
+                        if let Some(sheet) = self.channel_sheet.as_mut() {
+                            sheet.error = said;
+                        }
+                    }
+                }
+            }
+            // One of the pool's rows was taken out: the pool is read
+            // again for the sheet, the counts with it.
+            StartMsg::ChannelSourceRemove(id) => {
+                let Some(sheet) = self.channel_sheet.as_ref() else {
+                    return;
+                };
+                let channel = sheet.channel.clone();
+                if let Err(said) = sources::remove(&studio.host.dirs, &channel, &id) {
+                    studio.notify(&said, true);
+                }
+                self.sheet_reread(&studio.host.dirs);
+                self.channels_read(&studio.host.dirs);
+            }
+            // The sheet's Tune: the settings open on their Production
+            // page, on this channel's recipe - every segment the channel
+            // makes is tuned there.
+            StartMsg::ChannelTune(id) => {
+                use crate::panes::settings::{PRODUCTION_PAGE, SettingsMsg};
+                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned()
+                else {
+                    return;
+                };
+                studio.settings.production.channel = Some(channel);
+                self.channel_sheet = None;
+                studio.handle(crate::panes::Msg::Settings(SettingsMsg::Open));
+                studio.handle(crate::panes::Msg::Settings(SettingsMsg::PageChanged(
+                    PRODUCTION_PAGE,
+                )));
+            }
+            // The channel goes: the confirmation sheet asks first, because
+            // its pool and its recipe go with it. Its made videos stay -
+            // they are the person's, on the disk.
+            StartMsg::ChannelRemove(id) => {
+                let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned()
+                else {
+                    return;
+                };
+                studio.confirm = Some(crate::studio::Confirm::RemoveChannel {
+                    id: channel.id.clone(),
+                    name: channel.name.clone(),
+                });
+            }
+            // The add-a-channel tile: the sheet comes up on the
+            // green-screen kind's own words, as the first run's choice
+            // would have named it.
+            StartMsg::ChannelAddOpen => {
+                self.channel_add = ChannelAdd {
+                    open: true,
+                    kind: ContentType::GreenScreen,
+                    name: t("onboarding.greenScreen"),
+                    error: String::new(),
+                };
+            }
+            // One of the two kinds taken: the name field opens on the
+            // kind's own words, and the person's typing over it is kept.
+            StartMsg::ChannelAddKind(index) => {
+                let kind = match index {
+                    0 => ContentType::GreenScreen,
+                    1 => ContentType::Minecraft,
+                    other => {
+                        log::warn!(
+                            "start: the sheet offered content type {other}, of which there is none"
+                        );
+                        return;
+                    }
+                };
+                self.channel_add.kind = kind;
+                self.channel_add.name = kind_words(kind);
+                self.channel_add.error.clear();
+            }
+            StartMsg::ChannelAddName(name) => {
+                self.channel_add.name = name;
+            }
+            // Create: the channel is made and the sheet comes down; its
+            // card is in the row, and its recipe is the kind's default -
+            // or the kind's own tuned one, when a build before channels
+            // left one behind.
+            StartMsg::ChannelAddCreate => {
+                let add = std::mem::take(&mut self.channel_add);
+                match channel::make(&studio.host.dirs, add.kind, &add.name) {
+                    Ok(made) => {
+                        studio.notify(&tf("channels.made", &[&made.name]), false);
+                        self.channels_read(&studio.host.dirs);
+                    }
+                    Err(said) => {
+                        self.channel_add = add;
+                        self.channel_add.open = true;
+                        self.channel_add.error = said;
+                    }
+                }
+            }
+            StartMsg::ChannelAddClose => {
+                self.channel_add = Default::default();
+            }
         }
     }
 
@@ -636,6 +1028,204 @@ impl StartPane {
     fn name_edited(&mut self, name: String) {
         self.typed = !is_untitled(&name);
         self.name = name;
+    }
+
+    // ── the channels ──────────────────────────────────────────────
+
+    /// The one press, begun: the engine's `generate` on the scheduler's
+    /// long lane, its stages reported onto the event loop thread as they
+    /// happen, and its whole outcome answered to
+    /// [`StartMsg::ChannelFinished`] on the window's own thread.
+    ///
+    /// One press at a time: a second press while one runs is not a
+    /// racing of the first but a no-op - the rule is said by not
+    /// starting it, the way the one export at a time is.
+    fn channel_generate(&mut self, id: &str, studio: &mut Studio) {
+        if self.generating.is_some() {
+            return;
+        }
+        let Some(channel) = self.channels.iter().find(|held| held.id == id).cloned() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.generating = Some(Generation {
+            channel: channel.clone(),
+            stage: 1,
+            fraction: 0.0,
+            cancel: Arc::clone(&cancel),
+        });
+        let dirs = studio.host.dirs.clone();
+        log::info!(
+            "channels: a video of {} begun, a clip of its {} clips picked at random",
+            channel.name,
+            self.counts.get(&channel.id).map(|(clips, _)| *clips).unwrap_or(0),
+        );
+        spawn_long(
+            move || {
+                let result = automate::generate(&dirs, &channel, &cancel, &mut |step| {
+                    on_ui(move |studio, _, _| {
+                        studio.handle(crate::panes::Msg::Start(StartMsg::ChannelStep(step)));
+                    });
+                });
+                result
+            },
+            |studio, _, _, result| {
+                studio.handle(crate::panes::Msg::Start(StartMsg::ChannelFinished { result }));
+            },
+        );
+    }
+
+    /// The channels and their counts, read again: called at the launch
+    /// and after anything that changes them - a channel made or removed,
+    /// a clip joined or taken out, a video generated. A registry that
+    /// will not read is logged and the row falls to empty: the fault is
+    /// the file's, and the Production page says it in its own place.
+    pub fn channels_read(&mut self, dirs: &concat_host::dirs::AppDirs) {
+        match channel::list(dirs) {
+            Ok(channels) => {
+                self.channels = channels;
+                if self.channel_sheet.is_some()
+                    && let Some(sheet) = &self.channel_sheet
+                    && !self.channels.iter().any(|held| held.id == sheet.channel.id)
+                {
+                    // The channel whose sheet is up went - by its own
+                    // Remove, on another window - and the sheet goes too.
+                    self.channel_sheet = None;
+                }
+            }
+            Err(said) => {
+                log::warn!("channels: {said}; the row is empty this time");
+                self.channels.clear();
+            }
+        }
+        let mut counts = HashMap::new();
+        for channel in &self.channels {
+            let clips = sources::list(dirs, channel).map(|pool| pool.len()).unwrap_or(0);
+            let made = sources::used(dirs, channel)
+                .map(|history| history.len())
+                .unwrap_or(0);
+            counts.insert(channel.id.clone(), (clips, made));
+        }
+        self.counts = counts;
+    }
+
+    /// The sheet's pool, read again: after a clip is joined or taken out,
+    /// the list the sheet shows is the pool on the disk.
+    fn sheet_reread(&mut self, studio: &Studio) {
+        let Some(sheet) = self.channel_sheet.as_mut() else {
+            return;
+        };
+        let channel = sheet.channel.clone();
+        sheet.error.clear();
+        match sources::list(&studio.host.dirs, &channel)
+            .and_then(|pool| {
+                let history = sources::used(&studio.host.dirs, &channel)?;
+                Ok((pool, history))
+            }) {
+            Ok((pool, history)) => sheet.sources = rows_of(&pool, &history),
+            Err(said) => {
+                sheet.sources.clear();
+                sheet.error = said;
+            }
+        }
+        // The form's fields go with the clip they joined: a second clip
+        // is never the first one's name over again.
+        sheet.name_draft.clear();
+        sheet.url_draft.clear();
+    }
+
+    /// The channels as the row shows them: every card's name, kind mark
+    /// and count line, and the stage of the press that may be running on
+    /// it - the running one's own channel, and no other's.
+    pub fn channels_data(&self) -> Vec<ChannelData> {
+        self.channels
+            .iter()
+            .map(|channel| {
+                let (clips, made) = self
+                    .counts
+                    .get(&channel.id)
+                    .copied()
+                    .unwrap_or((0, 0));
+                let (generating, stage, progress) = match &self.generating {
+                    Some(run) if run.channel.id == channel.id => {
+                        (true, run.stage as i32, run.fraction)
+                    }
+                    _ => (false, 0, 0.0),
+                };
+                ChannelData {
+                    id: channel.id.as_str().into(),
+                    name: channel.name.as_str().into(),
+                    kind: channel.kind_index(),
+                    count: count_line(clips, made),
+                    generating,
+                    stage,
+                    progress,
+                }
+            })
+            .collect()
+    }
+
+    /// The sheet of the channel that is up, as the sheet shows it: the
+    /// channel's name, its line of life, the press that may be running
+    /// on it, and the form's drafts.
+    pub fn channel_sheet_data(&self) -> ChannelSheetData {
+        let Some(sheet) = self.channel_sheet.as_ref() else {
+            return ChannelSheetData::default();
+        };
+        let (clips, made) = self
+            .counts
+            .get(&sheet.channel.id)
+            .copied()
+            .unwrap_or_default();
+        let (generating, stage, progress) = match &self.generating {
+            Some(run) if run.channel.id == sheet.channel.id => {
+                (true, run.stage as i32, run.fraction)
+            }
+            _ => (false, 0, 0.0),
+        };
+        ChannelSheetData {
+            open: true,
+            name: sheet.channel.name.as_str().into(),
+            count: count_line(clips, made),
+            generating,
+            stage,
+            progress,
+            error: sheet.error.as_str().into(),
+            source_name: sheet.name_draft.as_str().into(),
+            source_url: sheet.url_draft.as_str().into(),
+        }
+    }
+
+    /// The clips of the channel whose sheet is up, as the sheet lists
+    /// them: their names, their links, and whether a video of each has
+    /// been made.
+    pub fn source_rows_data(&self) -> Vec<SourceRowData> {
+        let Some(sheet) = self.channel_sheet.as_ref() else {
+            return Vec::new();
+        };
+        sheet
+            .sources
+            .iter()
+            .map(|row| SourceRowData {
+                id: row.source.id.as_str().into(),
+                name: row.source.name.as_str().into(),
+                url: row.source.url.as_str().into(),
+                used: row.used,
+            })
+            .collect()
+    }
+
+    /// The add-a-channel sheet as it stands.
+    pub fn channel_add_data(&self) -> ChannelAddData {
+        ChannelAddData {
+            open: self.channel_add.open,
+            kind: match self.channel_add.kind {
+                ContentType::GreenScreen => 0,
+                ContentType::Minecraft => 1,
+            },
+            name: self.channel_add.name.as_str().into(),
+            error: self.channel_add.error.as_str().into(),
+        }
     }
 
     /// Puts the sheet up. A name somebody typed is kept for next time; one

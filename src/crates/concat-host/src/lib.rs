@@ -27,6 +27,7 @@ pub mod capcut;
 pub mod caption_styles;
 pub mod captions;
 pub mod cards;
+pub mod channel;
 pub mod consolidate;
 #[cfg(test)]
 mod consolidate_tests;
@@ -62,6 +63,7 @@ pub mod reverse;
 mod route;
 pub mod session;
 pub mod sounds;
+pub mod sources;
 pub mod srt;
 pub mod stabilize;
 pub mod templates;

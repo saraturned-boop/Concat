@@ -21,9 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_core::Halt;
+use concat_host::channel::Channel;
 use concat_host::database::ContentType;
 use concat_host::models::SourcePreference;
-use concat_host::recipe::{AssetKind, Overlay, Recipe};
+use concat_host::recipe::{AssetKind, Overlay, Recipe, Scope};
 use concat_host::updates::{self, Fixed, Installed, Release, Standing, Version};
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -393,9 +394,18 @@ pub fn installed(models: &[ModelState]) -> Vec<&ModelState> {
 /// the moment the person says it.
 #[derive(Default)]
 pub struct ProductionPane {
-    /// The recipe as the page holds it: the person's file when it read,
-    /// the kind's default while it would not.
+    /// The recipe as the page holds it: the channel's file when it read,
+    /// the as-it-is default while it would not.
     pub recipe: Recipe,
+    /// The channel whose recipe the page tunes: the one held when it is
+    /// still there, the first when the page opens fresh. `None` when
+    /// there is no channel at all - the page's own "nothing chosen"
+    /// state, because a recipe is of a channel and there is none.
+    pub channel: Option<Channel>,
+    /// Every channel there is, as the page's chooser lists them: the
+    /// first-run choice's own channel, and every one the person added
+    /// since.
+    pub channels: Vec<Channel>,
     /// Why the recipe's file would not read, said on the page until a
     /// save of what is held puts the file right; empty when it read.
     pub error: String,
@@ -574,10 +584,17 @@ impl SettingsPane {
             // mid-run brings another database's recipe with it, and the
             // page must not go on showing the one before.
             SettingsMsg::ProductionRefresh => self.production_refresh(studio),
+            SettingsMsg::ProductionChannelChosen(index) => {
+                let index = index.max(0) as usize;
+                if let Some(channel) = self.production.channels.get(index).cloned() {
+                    self.production.channel = Some(channel);
+                    self.production_refresh(studio);
+                }
+            }
             SettingsMsg::ProductionFramingChanged(index) => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     self.production.recipe.fill = index == 1;
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             // The picker runs with the studio unborrowed and answers as a
@@ -597,16 +614,17 @@ impl SettingsPane {
                 );
             }
             SettingsMsg::ProductionBackgroundChosen(path) => {
-                if let Some(content) = studio.content_type() {
-                    self.production_background(studio, content, &path);
+                if self.production.channel.is_some() {
+                    self.production_background(studio, &path);
                 }
             }
             SettingsMsg::ProductionBackgroundClear => {
-                if let Some(content) = studio.content_type() {
-                    Recipe::drop_asset(&studio.host.dirs, content.as_str(), "background");
+                if let Some(channel) = self.production.channel.clone() {
+                    let scope = Scope::Channel(&channel);
+                    Recipe::drop_asset(&studio.host.dirs, &scope, "background");
                     self.production.recipe.background = None;
                     self.production.background_art = slint::Image::default();
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionMusicPick => {
@@ -622,86 +640,87 @@ impl SettingsPane {
                 );
             }
             SettingsMsg::ProductionMusicChosen(path) => {
-                if let Some(content) = studio.content_type() {
-                    self.production_music(studio, content, &path);
+                if self.production.channel.is_some() {
+                    self.production_music(studio, &path);
                 }
             }
             SettingsMsg::ProductionMusicClear => {
-                if let Some(content) = studio.content_type() {
-                    Recipe::drop_asset(&studio.host.dirs, content.as_str(), "music");
+                if let Some(channel) = self.production.channel.clone() {
+                    let scope = Scope::Channel(&channel);
+                    Recipe::drop_asset(&studio.host.dirs, &scope, "music");
                     self.production.recipe.music = None;
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionMusicVolumeChanged(volume) => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     self.production.recipe.music_volume = volume as f64;
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionClipVolumeChanged(volume) => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     self.production.recipe.clip_volume = volume as f64;
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionTextAdd => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     self.production.recipe.texts.push(Overlay::default());
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionTextEdited { index, text } => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     if let Some(overlay) =
                         self.production.recipe.texts.get_mut(index.max(0) as usize)
                     {
                         overlay.content = text;
                     }
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionTextMoved { index, offset } => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     if let Some(overlay) =
                         self.production.recipe.texts.get_mut(index.max(0) as usize)
                     {
                         overlay.offset_y = offset.clamp(-3.0, 3.0) as f64;
                     }
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionTextSized { index, size } => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     if let Some(overlay) =
                         self.production.recipe.texts.get_mut(index.max(0) as usize)
                     {
                         overlay.font_size = size.clamp(0.02, 0.3) as f64;
                     }
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionTextColored { index, color } => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     if let Some(overlay) =
                         self.production.recipe.texts.get_mut(index.max(0) as usize)
                     {
                         overlay.color = color;
                     }
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionTextRemoved { index } => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     let at = index.max(0) as usize;
                     if at < self.production.recipe.texts.len() {
                         self.production.recipe.texts.remove(at);
                     }
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ProductionEffectToggled(id) => {
-                if let Some(content) = studio.content_type() {
+                if self.production.channel.is_some() {
                     if let Some(at) = self
                         .production
                         .recipe
@@ -713,7 +732,7 @@ impl SettingsPane {
                     } else {
                         self.production.recipe.effects.push(id);
                     }
-                    self.production_save(studio, content);
+                    self.production_save(studio);
                 }
             }
             SettingsMsg::ShortcutCapture(id) => self.capturing = Some(id),
@@ -1409,27 +1428,54 @@ impl SettingsPane {
         }
     }
 
-    /// The Production page's recipe, read for the kind the app makes.
-    /// A recipe that would not read is the page's own notice and the
-    /// kind's default in hand: the page is still tunable, and the first
-    /// save of what it holds puts the file right behind it. No kind
-    /// chosen at all - the choice never made - is the page's own note,
-    /// because the recipe is of a kind and there is none.
+    /// The Production page's recipe, read for the channel it tunes.
+    ///
+    /// The channels are re-read on the page's every opening, the way the
+    /// recipe itself is, for the same reason: a channel made on the
+    /// launch screen or a database imported mid-run changes which
+    /// channels there are, and a page that kept the old list would be
+    /// tuning a channel the app no longer has. The channel held is kept
+    /// when it is still there - so a person tuning one channel and
+    /// looking at another's settings comes back to their own - and the
+    /// first is taken when it is not, which is where a fresh page and the
+    /// first-run choice's follow-up question both open.
+    ///
+    /// A recipe that will not read is the page's own notice and the
+    /// as-it-is default in hand: the page is still tunable, and the first
+    /// save of what it holds puts the file right behind it. No channel at
+    /// all - the choice never made, its channel never arrived - is the
+    /// page's own note, because a recipe is of a channel and there is
+    /// none.
     fn production_refresh(&mut self, studio: &Studio) {
-        let Some(content) = studio.content_type() else {
-            self.production = ProductionPane::default();
-            return;
+        let channels = match concat_host::channel::list(&studio.host.dirs) {
+            Ok(channels) => channels,
+            Err(said) => {
+                log::warn!("settings: {said}; the Production page holds nothing");
+                self.production = ProductionPane::default();
+                self.production.error = said;
+                return;
+            }
         };
         self.production.error.clear();
-        match Recipe::load(&studio.host.dirs, content.as_str()) {
+        let held = self.production.channel.take();
+        self.production.channel = held
+            .filter(|held| channels.iter().any(|channel| channel.id == held.id))
+            .or_else(|| channels.first().cloned());
+        self.production.channels = channels;
+        let Some(channel) = self.production.channel.clone() else {
+            self.production.recipe = Recipe::default();
+            return;
+        };
+        let scope = Scope::Channel(&channel);
+        match Recipe::load(&studio.host.dirs, &scope) {
             Ok(recipe) => self.production.recipe = recipe,
             Err(said) => {
-                log::warn!("settings: {said}; the production page holds the kind's default");
+                log::warn!("settings: {said}; the production page holds the default");
                 self.production.error = said;
-                self.production.recipe = Recipe::default_for(content);
+                self.production.recipe = Recipe::default();
             }
         }
-        self.production_read_art(studio, content);
+        self.production_read_art(studio);
     }
 
     /// The background's picture for the preview, read once here so the
@@ -1437,7 +1483,9 @@ impl SettingsPane {
     /// not read the file again. A video background is named on the
     /// preview rather than drawn: a moving picture's frame is not a
     /// still a page can hold.
-    fn production_read_art(&mut self, studio: &Studio, content: ContentType) {
+    fn production_read_art(&mut self, studio: &Studio) {
+        let channel = self.production.channel.clone();
+        let scope = channel.as_ref().map(|channel| Scope::Channel(channel));
         self.production.background_art = self
             .production
             .recipe
@@ -1445,11 +1493,10 @@ impl SettingsPane {
             .as_ref()
             .filter(|asset| asset.kind == AssetKind::Image)
             .and_then(|asset| {
-                crate::host::image_at(&Recipe::asset_path(
-                    &studio.host.dirs,
-                    content.as_str(),
-                    asset,
-                ))
+                scope
+                    .as_ref()
+                    .map(|scope| Recipe::asset_path(&studio.host.dirs, scope, asset))
+                    .and_then(|path| crate::host::image_at(&path))
             })
             .unwrap_or_default();
     }
@@ -1459,12 +1506,12 @@ impl SettingsPane {
     /// there is nothing to forget. A save that would not take says so
     /// and keeps what was held; the next change tries again, and the
     /// person has lost nothing but the moment.
-    fn production_save(&mut self, studio: &mut Studio, content: ContentType) {
-        match self
-            .production
-            .recipe
-            .save(&studio.host.dirs, content.as_str())
-        {
+    fn production_save(&mut self, studio: &mut Studio) {
+        let Some(channel) = self.production.channel.clone() else {
+            return;
+        };
+        let scope = Scope::Channel(&channel);
+        match self.production.recipe.save(&studio.host.dirs, &scope) {
             Ok(()) => self.production.error.clear(),
             Err(said) => {
                 log::warn!("settings: {said}; the recipe is held on the page, not on the disk");
@@ -1479,12 +1526,7 @@ impl SettingsPane {
     /// clip of its own under the subject - because a picker's filter is
     /// a convenience and not a fact; a file that will not probe says so
     /// and changes nothing, and the drawn default frame stays.
-    fn production_background(
-        &mut self,
-        studio: &mut Studio,
-        content: ContentType,
-        picked: &std::path::Path,
-    ) {
+    fn production_background(&mut self, studio: &mut Studio, picked: &std::path::Path) {
         use concat_host::media::FileKind;
         let kind = match concat_host::media::probe(&picked.to_string_lossy()) {
             Ok(summary) => match summary.kind {
@@ -1514,17 +1556,15 @@ impl SettingsPane {
                 return;
             }
         };
-        match Recipe::keep(
-            &studio.host.dirs,
-            content.as_str(),
-            "background",
-            picked,
-            kind,
-        ) {
+        let Some(channel) = self.production.channel.clone() else {
+            return;
+        };
+        let scope = Scope::Channel(&channel);
+        match Recipe::keep(&studio.host.dirs, &scope, "background", picked, kind) {
             Ok(asset) => {
                 self.production.recipe.background = Some(asset);
-                self.production_read_art(studio, content);
-                self.production_save(studio, content);
+                self.production_read_art(studio);
+                self.production_save(studio);
             }
             Err(said) => studio.notify(&said, true),
         }
@@ -1534,12 +1574,7 @@ impl SettingsPane {
     /// the background is; the same probe, the same refuse-with-reason,
     /// and the one difference that a file that is not sound at all is
     /// the one refused.
-    fn production_music(
-        &mut self,
-        studio: &mut Studio,
-        content: ContentType,
-        picked: &std::path::Path,
-    ) {
+    fn production_music(&mut self, studio: &mut Studio, picked: &std::path::Path) {
         use concat_host::media::FileKind;
         let kind = match concat_host::media::probe(&picked.to_string_lossy()) {
             Ok(summary) => match summary.kind {
@@ -1568,10 +1603,14 @@ impl SettingsPane {
                 return;
             }
         };
-        match Recipe::keep(&studio.host.dirs, content.as_str(), "music", picked, kind) {
+        let Some(channel) = self.production.channel.clone() else {
+            return;
+        };
+        let scope = Scope::Channel(&channel);
+        match Recipe::keep(&studio.host.dirs, &scope, "music", picked, kind) {
             Ok(asset) => {
                 self.production.recipe.music = Some(asset);
-                self.production_save(studio, content);
+                self.production_save(studio);
             }
             Err(said) => studio.notify(&said, true),
         }
@@ -1820,8 +1859,21 @@ impl SettingsPane {
             // every publication because the recipe is the person's to
             // change out from under any of it, and it is small: a name and
             // a tick each.
-            production_none: studio.content_type().is_none(),
+            production_none: self.production.channel.is_none(),
             production_error: self.production.error.as_str().into(),
+            production_channels: ModelRc::from(Rc::new(VecModel::from(
+                self.production
+                    .channels
+                    .iter()
+                    .map(|channel| SharedString::from(channel.name.as_str()))
+                    .collect::<Vec<_>>(),
+            ))),
+            production_channel: self
+                .production
+                .channels
+                .iter()
+                .position(|channel| Some(channel) == self.production.channel.as_ref())
+                .unwrap_or(0) as i32,
             production_width: self.production.recipe.width as i32,
             production_height: self.production.recipe.height as i32,
             production_framing: if self.production.recipe.fill { 1 } else { 0 },

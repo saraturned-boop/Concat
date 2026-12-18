@@ -60,10 +60,16 @@ import { DockDivider, DockSide, SeatBox } from "dock.slint";
 import { Editor } from "editor.slint";
 import { PaneKind, Panes } from "workspace/pane-switcher.slint";
 import {
+    ChannelAddData,
+    ChannelAddDialog,
+    ChannelData,
+    ChannelDialog,
+    ChannelSheetData,
     ChipOption,
     NewProjectDialog,
     OnboardingData,
     RecentProjectData,
+    SourceRowData,
     StartData,
     StartScreen,
 } from "start.slint";
@@ -248,7 +254,8 @@ export component App inherits Window {
     }
     property <bool> sheet-open: root.export.open || root.settings.open
         || root.project-sheet.open || root.captions.open || Speech.data.open
-        || root.start.composing || root.new-voice.open || root.account.open;
+        || root.start.composing || root.new-voice.open || root.account.open
+        || root.channel-sheet.open || root.channel-add.open;
     changed sheet-open => {
         if (!root.sheet-open) {
             keys.focus();
@@ -283,6 +290,16 @@ export component App inherits Window {
     in property <[ChipOption]> start-sizes;
     in property <[ChipOption]> start-rates;
     in property <[RecentProjectData]> recents;
+    /// The person's channels, as the row of cards under the greeting;
+    /// see `channel.rs` in the engine for what a channel is.
+    in property <[ChannelData]> channels;
+    /// The channel's sheet: the channel named by the card that was
+    /// clicked, its clips, and the press that may be running on it.
+    in property <ChannelSheetData> channel-sheet;
+    /// The clips of the channel whose sheet is up.
+    in property <[SourceRowData]> channel-sources;
+    /// The add-a-channel sheet.
+    in property <ChannelAddData> channel-add;
 
     /// Put up the new-project sheet, and take it down again.
     callback start-compose();
@@ -326,6 +343,38 @@ export component App inherits Window {
     /// every segment on the Production page, or take the defaults.
     callback onboarding-tune();
     callback onboarding-default();
+
+    // ── the channels ──
+    // The one press on a channel's card: the pick of a clip of its pool
+    // at random, the fetch, the made project, the written video.
+    callback channel-generate(id: string);
+    /// The stop of the one press that is running.
+    callback channel-stop(id: string);
+    /// A channel's card was clicked: its sheet comes up.
+    callback channel-opened(id: string);
+    /// The channel's sheet goes down.
+    callback channel-close();
+    /// The sheet's own Generate, and its stop.
+    callback channel-generate-sheet();
+    callback channel-stop-sheet();
+    /// The link that joins the channel's pool.
+    callback channel-source-add(name: string, url: string);
+    /// The drafts of that link, as typed.
+    callback channel-source-name-edited(name: string);
+    callback channel-source-url-edited(url: string);
+    /// A clip was taken out of the pool.
+    callback channel-source-remove(id: string);
+    /// The settings open on the channel's recipe.
+    callback channel-tune();
+    /// The channel goes, its made videos staying.
+    callback channel-remove();
+    /// The add-a-channel sheet: its two verbs - a kind taken, a name
+    /// typed - and the sheet's own opening and closing.
+    callback channel-add-open();
+    callback channel-add-close();
+    callback channel-add-kind(index: int);
+    callback channel-add-name(name: string);
+    callback channel-add-create();
 
     // Title bar. The drag/maximize pair must be handled in main.rs — a window
     // cannot drag itself from inside the scene graph; the rest are seams like
@@ -419,7 +468,9 @@ export component App inherits Window {
     /// already exists, and showing the one in use in the file manager.
     callback settings-import-database();
     callback settings-reveal-database();
-    // ── the Production page: the recipe of the kind the app makes ──
+    // ── the Production page: the recipe of the channel it tunes ──
+    /// Which channel's recipe the Production page tunes.
+    callback settings-production-channel-changed(index: int);
     callback settings-production-framing-changed(index: int);
     callback settings-production-background-pick();
     callback settings-production-background-clear();
@@ -842,6 +893,7 @@ export component App inherits Window {
                 busy: root.start.busy;
                 version: root.app-version;
                 onboarding: root.onboarding;
+                channels: root.channels;
 
                 compose => { root.start-compose(); }
                 open => { root.start-open(); }
@@ -858,6 +910,10 @@ export component App inherits Window {
                 onboarding-import => { root.onboarding-import(); }
                 onboarding-tune => { root.onboarding-tune(); }
                 onboarding-default => { root.onboarding-default(); }
+                channel-generate(id) => { root.channel-generate(id); }
+                channel-stop(id) => { root.channel-stop(id); }
+                channel-opened(id) => { root.channel-opened(id); }
+                channel-add => { root.channel-add-open(); }
             }
 
             // Everything the workspace shows now reads the Editor global, so
@@ -1002,6 +1058,51 @@ export component App inherits Window {
         dismiss-error => { root.start-dismiss-error(); }
     }
 
+    // The channel's sheet, over the launch screen like the
+    // new-project sheet is: the clips of the channel that was clicked,
+    // the link that joins them, and its own verbs.
+    ChannelDialog {
+        fill: root.sheets-fill;
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: root.safe-area-insets.bottom;
+        inset-left: root.safe-area-insets.left;
+        inset-right: root.safe-area-insets.right;
+        x: 0;
+        y: root.sheets-top;
+        width: root.width;
+        height: root.height - root.sheets-top;
+        data: root.channel-sheet;
+        sources: root.channel-sources;
+
+        generate => { root.channel-generate-sheet(); }
+        stop => { root.channel-stop-sheet(); }
+        source-add(name, url) => { root.channel-source-add(name, url); }
+        source-name-edited(name) => { root.channel-source-name-edited(name); }
+        source-url-edited(url) => { root.channel-source-url-edited(url); }
+        source-remove(id) => { root.channel-source-remove(id); }
+        tune => { root.channel-tune(); }
+        remove => { root.channel-remove(); }
+    }
+
+    // The add-a-channel sheet, beside the channel's own: a kind of the
+    // two taken and a name for it.
+    AddChannelDialog {
+        fill: root.sheets-fill;
+        inset-top: root.safe-area-insets.top;
+        inset-bottom: root.safe-area-insets.bottom;
+        inset-left: root.safe-area-insets.left;
+        inset-right: root.safe-area-insets.right;
+        x: 0;
+        y: root.sheets-top;
+        width: root.width;
+        height: root.height - root.sheets-top;
+        data: root.channel-add;
+
+        kind-chosen(index) => { root.channel-add-kind(index); }
+        name-edited(name) => { root.channel-add-name(name); }
+        create => { root.channel-add-create(); }
+    }
+
     ExportDialog {
         inset-top: root.safe-area-insets.top;
         inset-bottom: root.safe-area-insets.bottom;
@@ -1062,6 +1163,9 @@ export component App inherits Window {
         show-log => { root.settings-show-log(); }
         import-database => { root.settings-import-database(); }
         reveal-database => { root.settings-reveal-database(); }
+        production-channel-changed(index) => {
+            root.settings-production-channel-changed(index);
+        }
         production-framing-changed(index) => {
             root.settings-production-framing-changed(index);
         }

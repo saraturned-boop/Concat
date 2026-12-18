@@ -28,6 +28,7 @@
 use std::path::{Path, PathBuf};
 
 use concat_host::database::{self, ContentType, Fault};
+use concat_host::dirs::AppDirs;
 
 use super::*;
 
@@ -80,6 +81,12 @@ impl Studio {
         self.prefs.content_type = Some(content.as_str().to_owned());
         self.prefs.save(&self.host.dirs);
         self.start.onboarding = Default::default();
+        // The choice's own channel: the first channel of the kind just
+        // chosen, named with the kind's own words, ready on the launch
+        // screen the moment the overlay comes down - the choice is not
+        // a fact about the app's past but a channel in its present.
+        ensure_first_channel(&self.host.dirs, content);
+        self.start.channels_read(&self.host.dirs);
         log::info!(
             "database: made at {}, and the app's state moved into it",
             root.display()
@@ -132,6 +139,13 @@ impl Studio {
             .or_else(|| self.prefs.content_type.clone());
         self.prefs.save(&self.host.dirs);
         self.start.onboarding = Default::default();
+        // An imported database from before channels is given the one its
+        // choice says it makes, as a launch would; one that has channels
+        // keeps every one of them.
+        if let Some(content) = self.content_type() {
+            ensure_first_channel(&self.host.dirs, content);
+        }
+        self.start.channels_read(&self.host.dirs);
         log::info!(
             "database: {} imported and in use; its settings and its projects are back",
             root.display()
@@ -158,6 +172,44 @@ impl Studio {
                     .as_deref()
                     .and_then(ContentType::from_name)
             })
+    }
+}
+
+/// The one channel an app that has chosen what it makes opens with,
+/// when no channel was ever made: the first channel of the chosen kind,
+/// named with the kind's own words, seeded from the kind's own recipe -
+/// the one a build before channels tuned, if one is there. A registry
+/// that already holds channels is left as it is; one that will not read
+/// is left empty rather than guessed over, its fault said by whoever
+/// reads the list next.
+///
+/// Called from the three moments a database's choice becomes the
+/// app's own: the launch that reads it, the making of one, and an
+/// import - so a channel always arrives with the choice, whichever way
+/// the choice arrived.
+pub fn ensure_first_channel(dirs: &AppDirs, content: ContentType) {
+    let held = match concat_host::channel::list(dirs) {
+        Ok(channels) => channels,
+        Err(said) => {
+            log::warn!("channels: {said}; no channel is made over it");
+            return;
+        }
+    };
+    if !held.is_empty() {
+        return;
+    }
+    let name = match content {
+        ContentType::GreenScreen => t("onboarding.greenScreen"),
+        ContentType::Minecraft => t("onboarding.minecraftClips"),
+    };
+    match concat_host::channel::make(dirs, content, &name) {
+        Ok(made) => log::info!(
+            "channels: {} made as the choice's own channel",
+            made.name
+        ),
+        Err(said) => log::warn!(
+            "channels: the choice's own channel could not be made: {said}"
+        ),
     }
 }
 

@@ -1827,6 +1827,24 @@ impl Studio {
             same_onboarding,
             |data| app.set_onboarding(data),
         );
+        // The channels, their row of cards, and the sheet of the one
+        // that is up: the row is a model synced like the recents are,
+        // and the two sheets are structs with no model in them, said
+        // whole or not at all.
+        sync(&models.channels, self.start.channels_data());
+        set_changed(
+            app.get_channel_sheet(),
+            self.start.channel_sheet_data(),
+            |a, b| a == b,
+            |data| app.set_channel_sheet(data),
+        );
+        sync(&models.channel_sources, self.start.source_rows_data());
+        set_changed(
+            app.get_channel_add(),
+            self.start.channel_add_data(),
+            |a, b| a == b,
+            |data| app.set_channel_add(data),
+        );
         app.set_recents_total(self.recents.len() as i32);
         sync(
             &models.recents,

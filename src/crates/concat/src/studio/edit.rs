@@ -102,6 +102,17 @@ impl Studio {
             Some(Confirm::RemoveTrack { lane }) => {
                 self.apply(Command::RemoveTrack { lane });
             }
+            // The channel goes, its made videos staying: the registry
+            // re-read for the row, and the sheet of the channel that went
+            // with it.
+            Some(Confirm::RemoveChannel { id, .. }) => {
+                let dirs = self.host.dirs.clone();
+                match concat_host::channel::remove(&dirs, &id) {
+                    Ok(gone) => self.notify(&tf("channels.removed", &[&gone.name]), false),
+                    Err(said) => self.notify(&said, true),
+                }
+                self.start.channels_read(&dirs);
+            }
             Some(Confirm::ReplaceExport { .. }) => {
                 self.handle(crate::panes::Msg::Export(
                     crate::panes::export::ExportMsg::Overwrite,
@@ -158,6 +169,18 @@ impl Studio {
                     title: t("timeline.deleteTrackTitle").into(),
                     message: message.into(),
                     action: t("common.delete").into(),
+                    ..Default::default()
+                }
+            }
+            // The channel goes, its made videos staying - said plainly in
+            // the question, because that is the one thing a person needs
+            // to know before they say yes.
+            Confirm::RemoveChannel { name, .. } => {
+                crate::ui::ConfirmData {
+                    open: true,
+                    title: t("channels.removeTitle").into(),
+                    message: tf("channels.removeMessage", &[name]).into(),
+                    action: t("channels.remove").into(),
                     ..Default::default()
                 }
             }

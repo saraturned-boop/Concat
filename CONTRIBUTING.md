@@ -1,26 +1,25 @@
-# Contributing to Concat
+# Contributing to VidPilot
 
-Thanks for being here. Concat is a video editor that runs entirely on the
-user's machine, and it gets better mostly through people using it hard and
-reporting what broke.
+Thanks for being here. VidPilot is an automated studio for Shorts and
+long-form video that runs entirely on the user's machine, and it gets better
+mostly through people using it hard and reporting what broke.
 
 ## The most valuable thing you can do
 
-Grab a build from the [Releases](https://github.com/jub0t/Concat/releases) page
-and edit a real video with it. Real footage finds what no reading of the
-source does. A good bug report (what you did, what happened, your
-OS, the media you used) is worth more than most patches.
+Grab a build from the
+[Releases](https://github.com/saraturned-boop/Concat/releases) page and edit
+a real video with it. Real footage finds what no reading of the source does. A
+good bug report (what you did, what happened, your OS, the media you used) is
+worth more than most patches.
 
-Longer-form discussion lives in
-[the contribution discussion](https://github.com/jub0t/Concat/discussions/3)
-and on [Discord](https://discord.gg/DVuPfpXfqP).
+Longer-form discussion lives in this repository's
+[Discussions](https://github.com/saraturned-boop/Concat/discussions).
 
 ## Before you write code
 
-Open an issue or drop into Discord first for anything beyond a small fix. Large
-areas are already in progress or intentionally deferred, and it is
-no fun to review a big PR that has to be turned down for reasons that were
-invisible from outside.
+Open an issue first for anything beyond a small fix. Large areas are already
+in progress or intentionally deferred, and it is no fun to review a big PR
+that has to be turned down for reasons that were invisible from outside.
 
 ## What we merge
 
@@ -34,9 +33,9 @@ After that, its size decides how it is handled:
   it, add a test where one fits, and keep it on topic.
 - **Large PRs nobody asked for go to the backlog.** We look at them when
   their area comes up, which can take a while. To skip the wait, open an
-  issue first and agree the approach there; a large PR that follows such
-  an issue is reviewed like a small one.
-- **PRs that take Concat the wrong way are closed**, whatever their size:
+  issue first and agree the approach there; a large PR that follows such an
+  issue is reviewed like a small one.
+- **PRs that take VidPilot the wrong way are closed**, whatever their size:
   lower quality or speed anywhere, a worse design than what is there, a
   feature that does not fit the product, or a new dependency we did not
   ask for. The reason is given in one line.
@@ -97,12 +96,13 @@ around you; the engine avoids cleverness on purpose.
 
 ## Licensing your contribution
 
-Concat is published under **AGPL-3.0-or-later** ([`LICENSE`](LICENSE)) and
-also licensed on commercial terms by its owner ([`LICENSING.md`](LICENSING.md)).
+VidPilot's code is free software under **AGPL-3.0-or-later**
+([`LICENSE`](LICENSE)); upstream Concat is additionally offered on commercial
+terms by its owner ([`LICENSING.md`](LICENSING.md) describes that side).
 
 Contributions come in under the terms in [`CLA.md`](CLA.md): **you license
 your contribution under the MIT No Attribution licence (MIT-0)**. You keep
-your copyright and can use your own work for anything; Concat's owner, and
+your copyright and can use your own work for anything; the project, and
 anyone else, can use it for anything too, commercial terms included, with no
 credit owed.
 
@@ -132,18 +132,18 @@ Use this header as it is, and don't add a copyright line of your own.
 
 If your patch brings in code you did not write, say so in the PR: what it is,
 where it came from, and its licence. It has to be under a permissive licence
-(MIT, BSD, Apache-2.0, zlib, ISC or similar), because Concat's commercial
-builds must be able to carry it too; GPL, AGPL, LGPL and other copyleft code
-cannot be merged. Licence problems are much cheaper to catch before a merge
-than after a release.
+(MIT, BSD, Apache-2.0, zlib, ISC or similar), because the code must be able to
+carry it on every licence it is distributed under; GPL, AGPL, LGPL and other
+copyleft code cannot be merged. Licence problems are much cheaper to catch
+before a merge than after a release.
 
 ## Trademarks
 
-The code is free to fork. The Concat name and logo are not covered by the AGPL
-grant; see [`TRADEMARK.md`](TRADEMARK.md). Forks are welcome; please ship them
-under your own name.
+The code is free to fork. The VidPilot name and mark are not covered by the
+AGPL grant; see [`TRADEMARK.md`](TRADEMARK.md). Forks are welcome; please ship
+them under your own name.
 
 ## Conduct
 
-[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) applies to the repo, the Discussions
-and Discord.
+[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) applies to the repository and its
+Discussions.

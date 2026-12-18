@@ -1,125 +1,70 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/concat-mark-dark.png" alt="Concat" width="100" />
+  <img src="../assets/brand/vidpilot-mark.svg" alt="VidPilot" width="100" />
 </p>
 
-<h1 align="center">Concat</h1>
-<h3 align="center">ویرایشگر ویدیوی رایگان، متن‌باز و چندسکویی.</h3>
+<h1 align="center">VidPilot</h1>
 
-<div align="center">
+<h3 align="center">استودیوی خودکار برای شورتس و ویدیوی بلند.</h3>
 
-<img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/editor.png" alt="Concat editor" width="100%" />
+<p align="center">VidPilot خودش ماده خام را به ویدیوی کاملِ آماده انتشار تبدیل می‌کند: تحلیل می‌کند، لحظه‌ها را انتخاب می‌کند، می‌بُرد، زیرنویس می‌گذارد، سبک می‌دهد و برون‌بری می‌کند — همراه با عنوان، توضیح و کلیدواژه‌هایی که با آن منتشر می‌شوند. یک موتور Rust، دو اپلیکیشن: <b>Windows</b> و <b>Android</b>.</p>
 
 <p align="center">
-  <a href="https://github.com/jub0t/Concat/releases"><img src="https://img.shields.io/github/downloads/jub0t/concat/total?style=flat&logo=github&logoColor=F8F8F8&label=Downloads&labelColor=212123&color=0568FD" alt="Total Downloads" /></a>
-  <a href="https://github.com/jub0t/Concat/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jub0t/Concat/ci.yml?style=flat&logo=githubactions&logoColor=F8F8F8&label=Build&labelColor=000000" alt="Build Status" /></a>
-  <a href="https://github.com/jub0t/Concat/releases"><img src="https://img.shields.io/badge/Version-0.2.14-0568FD?style=flat&logo=semver&logoColor=F8F8F8&labelColor=212123" alt="Concat Version 0.2.14" /></a>
-  <a href="https://discord.gg/DVuPfpXfqP"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=flat&logo=discord&logoColor=F8F8F8&labelColor=000000" alt="Join Concat Discord" /></a>
-  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-AGPL%20v3-0568FD?style=flat&logo=gnu&logoColor=F8F8F8&labelColor=212123" alt="License: AGPL-3.0-or-later" /></a>
+  <a href="https://github.com/saraturned-boop/Concat/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/saraturned-boop/Concat/ci.yml?style=flat&logo=githubactions&logoColor=F8F8F8&label=%D8%B3%D8%A7%D8%AE%D8%AA&labelColor=000000" alt="وضعیت ساخت" /></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/%D9%85%D8%AC%D9%88%D8%B2-AGPL%20v3-0568FD?style=flat&logo=gnu&logoColor=F8F8F8&labelColor=212123" alt="مجوز: AGPL-3.0-or-later" /></a>
+  <img src="https://img.shields.io/badge/%D8%B3%DA%A9%D9%88%D9%87%D8%A7-Windows%20%C2%B7%20Android-0568FD?style=flat&labelColor=212123" alt="سکوها: Windows و Android" />
 </p>
 
-<p align="center">
-  <a href="https://www.star-history.com/jub0t/concat"><img src="https://api.star-history.com/badge?repo=jub0t/concat&type=rank" alt="Star History Rank" height="62" /></a>
-  <a href="https://concatapp.com/"><img src="../assets/download_button.svg" alt="Download Concat" width="251" /></a>
-  <a href="https://trendshift.io/repositories/191379?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-191379" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/191379" alt="jub0t%2FConcat | Trendshift" width="250" height="55"/></a>
-</p>
+> **زبان‌های دیگر:** فهرست هر ۲۷ زبان در [نسخه انگلیسی](../README.md) است.
 
-[🇬🇧 English](../README.md) · [🇩🇪 Deutsch](README.de.md) · [🇪🇸 Español](README.es.md) · [🇫🇷 Français](README.fr.md) · [🇮🇹 Italiano](README.it.md) · [🇳🇱 Nederlands](README.nl.md) · [🇵🇱 Polski](README.pl.md) · [🇧🇷 Português (Brasil)](README.pt-BR.md) · [🇷🇺 Русский](README.ru.md) · [🇺🇦 Українська](README.uk.md) · [🇹🇷 Türkçe](README.tr.md) · [🇦🇿 Azərbaycanca](README.az.md) · [🇭🇷 Hrvatski](README.hr.md) · [🇭🇺 Magyar](README.hu.md) · [🇮🇩 Bahasa Indonesia](README.id.md) · [🇻🇳 Tiếng Việt](README.vi.md) · [🇹🇭 ไทย](README.th.md) · [🇯🇵 日本語](README.ja.md) · [🇰🇷 한국어](README.ko.md) · [🇨🇳 简体中文](README.zh-Hans.md) · [🇹🇼 繁體中文](README.zh-TW.md) · [🇸🇦 العربية](README.ar.md) · [🇮🇱 עברית](README.he.md) · **🇮🇷 فارسی** · [🇮🇳 हिन्दी](README.hi.md) · [🇵🇰 اردو](README.ur.md) · [🇧🇩 বাংলা](README.bn.md)
+## کاربرد VidPilot
 
-> ترجمه‌شده از README انگلیسی در ۱۱ اکتبر ۲۰۲۶. نسخهٔ انگلیسی همان نسخه‌ای است که به‌روز نگه داشته می‌شود.
+- **شورتس، ریلز، تیک‌تاک — از ماده بلند شما.** موتور خودش ماده را تماشا می‌کند: آنچه گفته شده را پیاده‌سازی متنی می‌کند، قوی‌ترین لحظه‌ها را می‌یابد، با قاب‌بندی دوباره خودکار هر چهره را در کادر نگه می‌دارد، مکث‌ها و پرگویی‌ها را می‌بُرد و می‌تواند مونتاژ را به ریتم یک آهنگ بنشاند.
+- **ویدیوی بلند، به‌طور خودکار کامل.** همان یک جریان، ویدیوی کامل می‌سازد: برش، زیرنویس، ظاهر، برون‌بری — تا 4K 60.
+- **بسته آماده انتشار همراه هر ویدیو.** عنوان، توضیح و کلیدواژه‌های تولیدشده همراه فایل نهایی می‌روند.
 
-## حامیان مالی
+> [!NOTE]
+> **پروژه کجاست:** موتور و خط تحلیل زیر همه این‌ها سر جای خود هستند (بنگرید به *وضعیت*)؛ هماهنگ‌سازی تک‌کلیکی و فراداده انتشارِ تولید خودکار در حال توسعه فعال‌اند — این نقشه راه این پروژه است و جهتِگیری هر تغییر در اینجا.
 
-<table width="100%">
-  <tr>
-    <td align="center">
-      <a href="https://proxyon.io/?ref=RyT0teOs"><img src="https://cdn.jsdelivr.net/gh/jub0t/Concat@main/assets/proxyon_sponsor_logo.png" alt="Proxyon" width="80" /></a><br />
-      <a href="https://proxyon.io/?ref=RyT0teOs"><b>Proxyon</b></a><br />
-      <sub>پراکسی‌های پرداخت به‌ازای مصرف برای توسعه‌دهندگان<br />با کد <code>JUB0T</code> ۲۰ ٪ تخفیف بگیرید</sub>
-    </td>
-  </tr>
-</table>
+## برجسته‌ها
 
-</div>
+- 🚫 **بدون واترمارک. بدون حساب. بدون بارگذاری.** ماده شما هرگز دیسک شما را ترک نمی‌کند: همه‌چیز روی دستگاه خودتان، آفلاین، حتی هوش مصنوعی.
+- 🤖 **موتوری که خودش تدوین می‌کند.** لحظه‌ها یافت می‌شوند، چهره‌ها دنبال و قاب می‌شوند، مکث‌ها و پرگویی‌ها بریده می‌شوند، ریتم دنبال می‌شود — یک کلیک همه را به ویدیوی کامل می‌بافد (در هر دو اپ در حال توسعه).
+- 💬 **زیرنویس خودکار** به زبانی که صحبت می‌کنید، با سبک و روی خط زمان، با هایلایت کلمه‌به‌کلمه.
+- 🗣️ **متن‌به‌گفتار و شبیه‌سازی صدا** به‌صورت محلی؛ یا صدایی که با جداسازی و پاک‌سازی صدا از نویزش بیرون کشیده می‌شود.
+- 🧍 **حذف پس‌زمینه، کروماکی، ماسک** — افراد و اشیاء برای شما بریده می‌شوند، روی خود دستگاه.
+- ✨ **بیش از ۱۰۰ افکت، فیلتر و گذار، ۲۵ افکت صوتی**، فریم‌های کلیدی با ویرایشگر منحنی، رامپ‌ها و منحنی‌های سرعت.
+- ✂️ **برش دقیق تا فریم:** چندمسیره، چند خط زمان، ریپل، خط زمان مغناطیسی، واگرد در هر ویرایش.
+- 📤 **برون‌بری:** H.264، HEVC، AV1 روی کدگذارهای خود دستگاه، تا 4K 60 ده‌بیتی.
+- 🤝 **اسکریپت‌پذیر از سر تا ته:** سرور MCP داخلی (`concat --mcp`, [docs/MCP.md](MCP.md)) به Claude و عامل‌های هوش مصنوعی دیگر اجازه می‌دهد پروژه‌ها را مستقیم ویرایش کنند؛ به‌علاوه API از نوع JSON-RPC و خط فرمان.
 
-> [!IMPORTANT]
-> **وب‌سایت رسمی Concat نشانی [concatapp.com](https://concatapp.com/) است.** نسخه‌های رسمی فقط از آنجا و از [GitHub Releases](https://github.com/jub0t/Concat/releases) می‌آیند. Concat رایگان و بدون تبلیغ است، پس نسخه‌ای که پول بخواهد یا تبلیغ نشان دهد از ما نیست.
+## وضعیت
 
-## دربارهٔ Concat
+| انجام‌شده | در حال کار |
+| --- | --- |
+| یک موتور Rust، دو اپلیکیشن منتشرشده (Windows, Android) — ویرایشگر کامل + خط تحلیل خودکار (پیاده‌سازی متنی، لحظه‌ها، افراد/قاب‌بندی دوباره، ریتم، مکث‌ها، پرگویی‌ها) | جریان تولید تک‌کلیکی در هر دو رابط |
+| سطوح خودکارسازی: سرور MCP، API JSON-RPC، خط فرمان، الگوهای پروژه | عنوان، توضیح و کلیدواژه‌های تولید خودکار |
+| ۲۷ زبان، اول محلی، مدل‌های هوش مصنوعی آفلاین | بسته انتشار / کمک به بارگذاری |
 
-Concat یک ویرایشگر ویدیوی رایگان و متن‌باز برای macOS، Windows، Linux و Android است. هر آنچه بیشتر تدوین‌ها لازم دارند را پوشش می‌دهد: زیرنویس خودکار، جداسازی صدا، تبدیل متن به گفتار، حذف پس‌زمینه، انیمیشن‌ها و فریم‌های کلیدی، جلوه‌ها و عنوان‌ها، برش چندتراکی، خروجی 4K. و بدون هیچ دامی: بدون واترمارک، بدون حساب کاربری، بدون اشتراک، بدون بارگذاری.
+## ساخت از کد منبع
 
-همه‌چیز به‌صورت محلی روی یک موتور بومی Rust با ترکیب‌کنندهٔ GPU اجرا می‌شود. نصب کنید، فیلم‌ها را بیندازید، برش بزنید. مدل‌های هوش مصنوعی برای زیرنویس، صدا و برش پس‌زمینه یک بار از تنظیمات دانلود می‌شوند و بعد از آن آفلاین کار می‌کنند. فیلم‌های شما هرگز از دیسکتان خارج نمی‌شوند.
+به Rust 1.95 یا جدیدتر نیاز دارید (بنگرید به `rust-version` در `src/Cargo.toml`)، کتابخانه‌های توسعه FFmpeg 7+، cmake و کامپایلر C++.
 
-**مناسب برای:** TikTok، Reels و Shorts، ویدیوهای YouTube، آموزش‌ها و ضبط صفحه، کلیپ‌های پادکست، میم‌ها.
+```sh
+cd src
+cargo run -p concat          # پنجره برنامه
+cargo test                    # مجموعه آزمون‌ها
+```
 
-**برای ماشین‌ها هم:** یک API به‌صورت JSON-RPC، تا اسکریپت‌ها و عامل‌های هوش مصنوعی هم بتوانند با آن ویدیو برش بزنند.
+برای اندروید: موتور با `scripts/ffmpeg-mobile.sh`، `scripts/sherpa-mobile.sh` و `scripts/android-libs.sh` کراس‌بیلد می‌شود، سپس `android-native/build-rust.sh` و `./gradlew assembleRelease` — بنگرید به `android-native/README.md`.
 
-## نکات برجسته
+اگر متنی را که رابط نشان می‌دهد تغییر می‌دهید، از ریشه مخزن `python3 scripts/locales.py` را اجرا کنید. جزئیات کامل: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-- 🚫 **بدون واترمارک. بدون حساب کاربری. بدون دیوار پرداخت.** هرگز.
-- 🔒 **۱۰۰ ٪ محلی.** هیچ‌چیز بارگذاری نمی‌شود، هوش مصنوعی هم همین‌طور. آفلاین کار می‌کند.
-- 💬 **زیرنویس خودکار.** به زبانی که صحبت می‌کنید، روی دستگاه خودتان ساخته می‌شود، با استایل و آماده روی تایم‌لاین.
-- 🎤 **جداسازی صدا.** صدا را از موسیقی یا نویزش بیرون بکشید، یا آن را حذف کنید، هر بخش با سطح صدای خودش.
-- 🗣️ **تبدیل متن به گفتار + شبیه‌سازی صدا.** یک صدای محلی رایگان، یا هر صدایی از چند ثانیه ضبط. روی دسکتاپ.
-- 🧍 **حذف پس‌زمینه، کروماکی و ماسک.** افراد و اشیا برایتان جدا می‌شوند، پرده سبز خودش کلید می‌خورد، و روی هر کلیپ مجموعه‌ای از ماسک‌ها هست که هرکدام حالت و فریم‌های کلیدی خودش را دارد.
-- 🌀 **انیمیشن‌های ورود، خروج و حلقه.** برای کلیپ‌ها، تصویرها، عنوان‌ها و شکل‌ها. هرکدام پیش از انتخاب روی کارت خودش پخش می‌شود.
-- ✨ **بیش از ۱۰۰ جلوه، فیلتر و گذار، و ۲۵ جلوه صوتی.** حال‌وهوای سینمایی، لرزش و ضربه، رترو، وایپ، همه زنده در پیش‌نمایش. گذار کلیپی است که مثل هر کلیپ دیگر جابه‌جا و برش می‌دهید.
-- 🎞️ **فریم‌های کلیدی.** موقعیت، مقیاس، اندازه، چرخش، شفافیت، بلندی صدا، پارامترهای جلوه‌ها. ویرایشگر منحنی داخلی.
-- 🏃 **شیب‌ها و منحنی‌های سرعت.** ثابت یا ترسیم‌شده، نرم یا مستقیم. فریم ثابت و پخش معکوس.
-- 🪄 **بهبود و لرزش‌گیر.** تصویر نرم یا قدیمی را بازسازی کنید، تا 2K. نمای لرزان را آرام کنید.
-- ✂️ **سریع ببرید، دقیق ببرید.** تقسیم، تریم، ریپل، ادغام، زیرنویس‌ها و لایه‌های روی‌هم پیوسته، و در صورت تمایل تایم‌لاین مغناطیسی. هر برش دقیقاً روی فریم می‌نشیند، در پیش‌نمایش و خروجی یکسان.
-- 🎚️ **چندتراکی، چندتایم‌لاینی.** ویدیو، تصویر ثابت، عنوان و شکل را روی هر تعداد تراک که می‌خواهید روی هم بگذارید. چند برش در یک پروژه. حالت‌های ترکیب، برش تصویر، وارونه‌کردن.
-- 📝 **عنوان‌ها و شکل‌ها.** فونت، حاشیه، سایه، پلاک پس‌زمینه، ایموجی رنگی و پیش‌تنظیم‌هایی برای عربی، چینی، هندی، تایلندی و هشت زبان دیگر. شکل‌هایی با گرادیان، ستاره، خط‌دور و سایه.
-- 🎙️ **صداگذاری و پاک‌سازی صدا با یک کلید.** روی برشتان ضبط کنید. حذف نویز، بهبود صدا، یکسان‌سازی بلندی صدا. به‌علاوه سنجاب، ربات، تلفن و بقیه.
-- 📤 **خروجی.** H.264، HEVC، AV1، با رمزگذار خود رایانه‌تان. تا 4K 60، رنگ ۱۰ بیتی.
-- ⚡ **سریع.** پروکسی داخلی، تا 4K روان پیمایش شود. عنوان‌ها روی همه هسته‌ها رسم می‌شوند و هر جلوه همان لحظه باز شدن پنجره آماده است.
-- 🛟 **روی هر دستگاهی ادامه می‌دهد.** وقتی تراشه گرافیکی از کار می‌افتد، پیش‌نمایش همچنان رسم می‌کند.
-- 🤖 **اسکریپت‌پذیر.** یک API به‌صورت JSON-RPC که اسکریپت‌ها و عامل‌های هوش مصنوعی می‌توانند با آن ویدیو برش بزنند. ساختن از کد منبع، یک ابزار خط فرمان را هم اضافه می‌کند.
-- 🖥️ **macOS، Windows، Linux، Android.** ۲۷ زبان. همان برنامه، همان فایل‌های پروژه.
+## برای عامل‌های هوش مصنوعی و اسکریپت‌ها
 
-## دانلود
+VidPilot برای رانده‌شدن به دست عامل‌ها ساخته شده: سرور MCP داخلی (`concat --mcp` — یک خط برای راه‌اندازی, [docs/MCP.md](MCP.md))، همان API به‌صورت JSON-RPC، و `concat-cli` موتور را بدون رابط می‌راند. `AGENTS.md` در ریشه مخزن، متن الزامی هر عاملی است که در این مخزن کار می‌کند.
 
-دو راه ورود:
+## سپاس‌ها و مجوز
 
-1. **[وب‌سایت](https://concatapp.com/)** نسخهٔ مناسب دستگاهتان را به شما می‌دهد. از اینجا شروع کنید.
-2. **[GitHub Releases](https://github.com/jub0t/Concat/releases)** همهٔ نسخه‌ها را برای همهٔ سکوها دارد، با نصب‌کننده‌ها، بسته‌ها و چک‌سام‌ها. برای وقتی که می‌خواهید خودتان انتخاب کنید.
-
-Concat در مرحلهٔ **بتا** است: کار می‌کند و هنوز لبه‌های تیزی دارد. وقتی یکی را پیدا کردید [بگویید](https://github.com/jub0t/Concat/issues).
-
-**سکوها**
-
-- ✅ **Windows** · x86_64 (ساخت‌های ARM فعلاً متوقف شده‌اند، [#326](https://github.com/jub0t/Concat/issues/326) را ببینید). یک نصب‌کننده و یک `.msi`. اگر SmartScreen یک نسخهٔ امضانشده را متوقف کرد: **More info** › **Run anyway**
-- ✅ **macOS** · Intel و Apple Silicon. اگر macOS از باز کردن نسخهٔ امضانشده خودداری کرد: `xattr -dr com.apple.quarantine /Applications/Concat.app`
-- ✅ **Linux** · x86_64 و ARM. ‏`.deb`، `.rpm`، `.AppImage` و یک بستهٔ Arch. همچنین یک Flatpak روی **[Flatpark](https://flatpark.org/apps/app.concat.editor/)**، یک مخزن Flatpak اجتماعی که `.deb` معماری x86_64 هر انتشار را بسته‌بندی می‌کند و همراه آن به‌روز می‌شود
-- ✅ **Android** · گوشی‌ها و تبلت‌ها
-
-✅ پشتیبانی‌شده · 🚧 در دست کار · 🧪 در انتظار آزمایش
-
-**نیازمندی‌های سیستم** و اندازهٔ مدل‌های اختیاری در [وب‌سایت](https://concatapp.com/guides/system-requirements) آمده است.
-
-**[Code signing policy](../CODE_SIGNING.md)**
-
-## چطور مشارکت کنیم
-
-> [!IMPORTANT]
-> بهترین راه مشارکت این است که نسخه‌ای از صفحهٔ [Releases](https://github.com/jub0t/Concat/releases) بگیرید و از آن استفاده کنید: پیدا کنید کجا خراب می‌شود و بگویید کجا می‌تواند بهتر باشد.
->
-> آمادهٔ کدنویسی هستید؟ [CONTRIBUTING.md](../CONTRIBUTING.md) راه‌اندازی، چیدمان درخت، بررسی‌هایی که باید اجرا شوند و نحوهٔ مجوزدهی مشارکت‌ها را پوشش می‌دهد. Concat را از یک اسکریپت، سرویس یا عامل هدایت می‌کنید؟ [مستندات توسعه‌دهندگان](https://concatapp.com/docs) API و روش انتقال Concat را پوشش می‌دهد: JSON-RPC. پروژه در [این گفت‌وگو](https://github.com/jub0t/Concat/discussions/3) معرفی شد.
-> 
-> مشارکت‌کنندگان می‌توانند نقش `@Contributor` را در سرور Discord بگیرند: فقط درخواست کنید.
-
-## تاریخچهٔ ستاره‌ها
-
-<a href="https://www.star-history.com/?repos=jub0t%2Fconcat&type=date&releases=&legend=bottom-right">
- <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=jub0t/concat&type=date&legend=bottom-right" />
-</a>
-
-## مشارکت‌کنندگان
-
-<a href="https://github.com/jub0t/Concat/graphs/contributors">
-  <img alt="Contributors" src="https://contrib.rocks/image?repo=jub0t/concat">
-</a>
-
-## DMCA
-
-اگر فکر می‌کنید چیزی در این مخزن، نسخه‌های منتشرشدهٔ آن، یا بسته یا مدلی که توزیع می‌کند حق نشر شما را نقض می‌کند، به [jub0trd@gmail.com](mailto:jub0trd@gmail.com) ایمیل بزنید و این موارد را بفرستید: شرحی از اثری که مالک آن هستید، پیوندی به جایی که محتوای ناقض در اینجا آمده است، اطلاعات تماس خود، بیانیه‌ای مبنی بر اینکه با حسن نیت باور دارید این استفاده از سوی شما، نمایندهٔ شما یا قانون مجاز نشده است، و بیانیه‌ای، با پذیرش مجازات شهادت دروغ، مبنی بر اینکه اعلان دقیق است و شما مالک هستید یا مجازید از طرف مالک اقدام کنید، با امضای دستی یا الکترونیکی شما. به اعلان‌های معتبر به‌سرعت رسیدگی می‌شود و هر کسی که محتوایش حذف شود می‌تواند اعلان متقابل را به همین نشانی بفرستد.
+- VidPilot نرم‌افزار آزاد زیر **[AGPL-3.0-or-later](../LICENSE)** است.
+- بر پایه **[Concat](https://github.com/jub0t/Concat)** ساخته شده — ویرایشگر ویدیوی آزاد و متن‌بازِ [jub0t](https://github.com/jub0t)؛ VidPilot شاخه‌ای از آن است که با نام و نشان خودش توزیع می‌شود (بنگرید به [TRADEMARK.md](../TRADEMARK.md)). نام Concat و لوگویش از آنِ پروژه Concat است.
+- نام و نشان VidPilot از آنِ این پروژه است: مثلث پخشی که بر فراز شورون خلبان پرواز می‌کند، در `assets/brand/vidpilot-mark.svg`.

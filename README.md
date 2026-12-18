@@ -40,7 +40,7 @@
 ## Status
 
 | Done | In progress |
---- | ---
+| --- | --- |
 | One Rust engine, two shipped apps (Windows, Android) — full editor + the automated analysis pipeline (transcript, moments, people/reframe, beats, pauses, fillers) | The one-click production flow on both UIs |
 | The automation surfaces: MCP server, JSON-RPC API, CLI, project templates | Auto-generated title, description and keywords |
 | 27 languages, local-first, offline AI models | The publish package / upload assistance |

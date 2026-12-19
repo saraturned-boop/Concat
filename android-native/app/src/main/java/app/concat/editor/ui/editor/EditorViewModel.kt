@@ -325,6 +325,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             change(t(R.string.clipInspector_transition)) {
                 val view = apply(Commands.addTransitionClip(packageId, name, start, duration = 1.0))
                 view.createdId?.let { id -> _ui.update { it.copy(selected = id) } }
+                view
             }
             return
         }

@@ -39,6 +39,7 @@ pub mod wire;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -50,9 +51,14 @@ use concat_effects::Catalogue;
 use concat_effects::manifest::Kind;
 use concat_export::{ExportClip, ExportRequest};
 pub use concat_host::AppDirs;
+use concat_host::automate;
+use concat_host::channel::{self, Channel};
 use concat_host::cutout::{self, AnalyseRequest, Cutouts};
+use concat_host::database::ContentType;
 use concat_host::export::{self, Exporter};
 use concat_host::preview::{FrameSpec, Monitor};
+use concat_host::recipe::{AssetKind, Recipe, Scope};
+use concat_host::sources;
 use concat_host::stabilize::{StabilizeRequest, Stabilizers};
 use concat_host::templates::{self, SlotFill};
 use concat_host::{ProjectInfo, Session, Titles, lock, media, projects};
@@ -60,10 +66,10 @@ pub use wire::{Command, VideoSettings};
 
 pub use message::{
     API_VERSION, ApiError, CaptionEditOp, CaptionInfo, CaptionLayoutChange, CaptionLayoutInfo,
-    CaptionSegment, CaptionStyleInfo, CaptionWord, CaptionWordInfo, CaptionsEdited, ClipBounds,
-    Dirs, Done, EditorView, ErrorCode, Event, ExportSpec, Fill, JobState, JobStatus, ModelInfo,
-    ModelsInfo, PackageInfo, ParamInfo, PeaksInfo, Picture, Reply, Request, Response, SettingsView,
-    ShapeCard, Started, VersionInfo, VoiceItem, Written,
+    CaptionSegment, CaptionStyleInfo, CaptionWord, CaptionWordInfo, CaptionsEdited, ChannelCard,
+    ClipBounds, Dirs, Done, EditorView, ErrorCode, Event, ExportSpec, Fill, JobState, JobStatus,
+    ModelInfo, ModelsInfo, PackageInfo, ParamInfo, PeaksInfo, Picture, Reply, Request, Response,
+    SettingsView, ShapeCard, SourceInfo, Started, VersionInfo, VoiceItem, Written,
 };
 
 /// The export sheet's middle quality, and what an export gets when the
@@ -263,6 +269,13 @@ pub struct Api {
     speech: Arc<concat_speech::Speech>,
     /// The one-at-a-time slot reversed copies are written through.
     reversers: Arc<concat_host::Reversers>,
+    /// The one-at-a-time slot a channel's Generate runs through: one
+    /// press, its stop flag, and the channel it is pressing on. One,
+    /// not a map, for the reason the launch screen's own one is one:
+    /// two presses at once would fetch two clips and write two videos
+    /// in one folder, and the one-at-a-time rule is the simpler thing
+    /// to say.
+    presses: Arc<Presses>,
 }
 
 /// A way to stop the jobs of one [`Api`] from any thread, without waiting
@@ -331,6 +344,7 @@ impl Api {
             transcriber: Arc::new(concat_speech::Transcriber::new()),
             speech: Arc::new(concat_speech::Speech::new()),
             reversers: Arc::new(concat_host::Reversers::new()),
+            presses: Arc::new(Presses::default()),
         }
     }
 
@@ -661,6 +675,45 @@ impl Api {
                     Some(output) => Ok(Reply::Written(self.frame(&path, time, &output, size)?)),
                     None => Ok(Reply::Picture(self.picture(&path, time, size)?)),
                 }
+            }
+
+            // ── the channels ──────────────────────────────────────
+            Request::ChannelList => Ok(Reply::Channels(self.channel_list()?)),
+            Request::ChannelMake { kind, name } => {
+                Ok(Reply::Channel(self.channel_make(&kind, &name)?))
+            }
+            Request::ChannelRename { id, name } => {
+                self.channel_rename(&id, &name)?;
+                Ok(Reply::Done(Done {}))
+            }
+            Request::ChannelRemove { id } => {
+                self.channel_remove(&id)?;
+                Ok(Reply::Done(Done {}))
+            }
+            Request::ChannelSources { id } => {
+                Ok(Reply::Sources(self.channel_sources(&id)?))
+            }
+            Request::ChannelSourceAdd { id, name, url } => {
+                Ok(Reply::Source(self.channel_source_add(&id, &name, &url)?))
+            }
+            Request::ChannelSourceRemove { id, source_id } => {
+                self.channel_source_remove(&id, &source_id)?;
+                Ok(Reply::Done(Done {}))
+            }
+            Request::ChannelRecipeGet { id } => {
+                Ok(Reply::Recipe(self.channel_recipe_get(&id)?))
+            }
+            Request::ChannelRecipeSet { id, recipe } => {
+                self.channel_recipe_set(&id, recipe)?;
+                Ok(Reply::Done(Done {}))
+            }
+            Request::ChannelRecipeKeep { id, slot, file } => {
+                Ok(Reply::Recipe(self.channel_recipe_keep(&id, &slot, &file)?))
+            }
+            Request::ChannelGenerate { id } => Ok(Reply::Started(self.channel_generate(&id)?)),
+            Request::ChannelCancel { job } => {
+                self.channel_cancel(&job)?;
+                Ok(Reply::Done(Done {}))
             }
         }
     }
@@ -1911,6 +1964,325 @@ impl Api {
         Ok(())
     }
 
+    // ── the channels ─────────────────────────────────────────────────
+    //
+    // The engine's own channel, sources and recipe modules, as requests:
+    // see `concat_host::channel` for what a channel is, `concat_host::sources`
+    // for the pool and the no-repeat pick, and `concat_host::recipe` for
+    // the settings the one press applies to every clip it makes a video
+    // of. Nothing here decides anything of its own; this is the layer
+    // that reaches them from beyond the window's process.
+
+    /// [`Request::ChannelList`]: every channel, in the order they were
+    /// made, with the counts of each pool and each made-list read
+    /// alongside - the way the launch screen reads them. A pool that
+    /// would not read counts as nothing and says so in the log, as the
+    /// launch screen does; the registry that would not read is an
+    /// error, as the channels themselves are: the person's channels
+    /// are not to be guessed away.
+    fn channel_list(&self) -> Result<Vec<ChannelCard>, ApiError> {
+        let channels = channel::list(&self.dirs).map_err(ApiError::failed)?;
+        Ok(channels
+            .iter()
+            .map(|channel| {
+                let clips = sources::list(&self.dirs, channel).map(|pool| pool.len());
+                let made = sources::used(&self.dirs, channel).map(|history| history.len());
+                for read in [&clips, &made] {
+                    if let Err(said) = read {
+                        log::warn!("channels: {said}; counted as nothing");
+                    }
+                }
+                ChannelCard {
+                    id: channel.id.clone(),
+                    name: channel.name.clone(),
+                    kind: channel.kind.clone(),
+                    created: channel.created,
+                    clips: clips.unwrap_or(0),
+                    made: made.unwrap_or(0),
+                }
+            })
+            .collect())
+    }
+
+    /// [`Request::ChannelMake`]: the channel made, as the engine makes
+    /// one - its folder seeded from the kind's own recipe when a build
+    /// before channels tuned one - and answered with its counts.
+    fn channel_make(&self, kind: &str, name: &str) -> Result<ChannelCard, ApiError> {
+        let kind = ContentType::from_name(kind).ok_or_else(|| {
+            ApiError::invalid(format!("unknown kind {kind:?}: green-screen or minecraft"))
+        })?;
+        let made = channel::make(&self.dirs, kind, name).map_err(ApiError::failed)?;
+        Ok(ChannelCard {
+            id: made.id,
+            name: made.name,
+            kind: made.kind,
+            created: made.created,
+            clips: 0,
+            made: 0,
+        })
+    }
+
+    /// [`Request::ChannelRename`].
+    fn channel_rename(&self, id: &str, name: &str) -> Result<(), ApiError> {
+        channel::rename(&self.dirs, id, name).map_err(ApiError::failed)
+    }
+
+    /// [`Request::ChannelRemove`]: the registry entry and the channel's
+    /// folder go; the videos it made stay, as any project's do.
+    fn channel_remove(&self, id: &str) -> Result<(), ApiError> {
+        channel::remove(&self.dirs, id).map_err(ApiError::failed)?;
+        Ok(())
+    }
+
+    /// The channel named `id`, or the refusal there is none of.
+    fn channel_of(&self, id: &str) -> Result<Channel, ApiError> {
+        channel::of(&self.dirs, id).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!("there is no channel {id}"),
+            )
+        })
+    }
+
+    /// [`Request::ChannelSources`]: the pool, with which of it has been
+    /// made into a video already. The pool and the history are read
+    /// together - the made flags are the two files' agreement, not one
+    /// file's word.
+    fn channel_sources(&self, id: &str) -> Result<Vec<SourceInfo>, ApiError> {
+        let channel = self.channel_of(id)?;
+        let pool = sources::list(&self.dirs, &channel).map_err(ApiError::failed)?;
+        let history = sources::used(&self.dirs, &channel).map_err(ApiError::failed)?;
+        Ok(pool
+            .into_iter()
+            .map(|source| {
+                let made = history.iter().any(|held| held == &source.id);
+                SourceInfo {
+                    id: source.id,
+                    name: source.name,
+                    url: source.url,
+                    made,
+                }
+            })
+            .collect())
+    }
+
+    /// [`Request::ChannelSourceAdd`]: a clip's name and its direct
+    /// download link, joined to the pool, on the disk before the reply
+    /// says so.
+    fn channel_source_add(
+        &self,
+        id: &str,
+        name: &str,
+        url: &str,
+    ) -> Result<SourceInfo, ApiError> {
+        let channel = self.channel_of(id)?;
+        let added = sources::add(&self.dirs, &channel, name, url).map_err(ApiError::failed)?;
+        Ok(SourceInfo {
+            id: added.id,
+            name: added.name,
+            url: added.url,
+            made: false,
+        })
+    }
+
+    /// [`Request::ChannelSourceRemove`]: the clip leaves the pool; the
+    /// history stays as it is, because the past is not a pool's to
+    /// rewrite - a made clip stays made, and still never picked again.
+    fn channel_source_remove(&self, id: &str, source_id: &str) -> Result<(), ApiError> {
+        let channel = self.channel_of(id)?;
+        sources::remove(&self.dirs, &channel, source_id).map_err(ApiError::failed)?;
+        Ok(())
+    }
+
+    /// [`Request::ChannelRecipeGet`]: the recipe the channel makes
+    /// every video of, as data. A recipe file that will not read is an
+    /// error with its reason, never a silent default: the person tuned
+    /// something, and a default would silently make segments they never
+    /// chose.
+    fn channel_recipe_get(&self, id: &str) -> Result<Recipe, ApiError> {
+        let channel = self.channel_of(id)?;
+        Recipe::load(&self.dirs, &Scope::Channel(&channel)).map_err(ApiError::failed)
+    }
+
+    /// [`Request::ChannelRecipeSet`]: the recipe written whole, one
+    /// motion, as the engine writes every file the app remembers.
+    fn channel_recipe_set(&self, id: &str, recipe: Recipe) -> Result<(), ApiError> {
+        let channel = self.channel_of(id)?;
+        recipe
+            .save(&self.dirs, &Scope::Channel(&channel))
+            .map_err(ApiError::failed)
+    }
+
+    /// [`Request::ChannelRecipeKeep`]: a chosen file copied into the
+    /// recipe's folder as its background or its music, replacing
+    /// whatever the slot held, and the recipe answered as it now
+    /// stands. The probe is the engine's own - the one the bin's
+    /// import runs - because a picker's filter is a convenience and
+    /// not a fact; a file that will not probe says so and changes
+    /// nothing, and a background that is sound (or a music that is not)
+    /// is the one refused.
+    fn channel_recipe_keep(&self, id: &str, slot: &str, file: &str) -> Result<Recipe, ApiError> {
+        use concat_host::media::FileKind;
+        let channel = self.channel_of(id)?;
+        let wants = match slot {
+            "background" | "music" => slot,
+            other => {
+                return Err(ApiError::invalid(format!(
+                    "unknown slot {other:?}: background or music"
+                )));
+            }
+        };
+        let summary = media::probe(file).map_err(ApiError::failed)?;
+        let kind = match (wants, summary.kind) {
+            ("background", FileKind::Image) => AssetKind::Image,
+            ("background", FileKind::Video) => AssetKind::Video,
+            ("background", FileKind::Audio) => {
+                return Err(ApiError::invalid(format!(
+                    "{file} is sound, not a background"
+                )));
+            }
+            ("music", FileKind::Audio) => AssetKind::Audio,
+            ("music", FileKind::Image | FileKind::Video) => {
+                return Err(ApiError::invalid(format!("{file} is not sound")));
+            }
+            _ => unreachable!("the slot was checked above"),
+        };
+        let scope = Scope::Channel(&channel);
+        let asset = Recipe::keep(&self.dirs, &scope, wants, Path::new(file), kind)
+            .map_err(ApiError::failed)?;
+        let mut recipe = Recipe::load(&self.dirs, &scope).map_err(ApiError::failed)?;
+        match wants {
+            "background" => recipe.background = Some(asset),
+            _ => recipe.music = Some(asset),
+        }
+        recipe.save(&self.dirs, &scope).map_err(ApiError::failed)?;
+        Ok(recipe)
+    }
+
+    /// [`Request::ChannelGenerate`]: the one press, started. A clip of
+    /// the channel's pool picked at random from the ones not yet made,
+    /// fetched, made into a project under the channel's recipe, and
+    /// written as a video beside it - the whole of
+    /// `concat_host::automate::generate`, on the scheduler's background
+    /// lane, reported as [`Event::ChannelProgress`] and ended by
+    /// [`Event::ChannelDone`] or [`Event::ChannelFailed`].
+    ///
+    /// One press at a time, as the launch screen holds one: a second
+    /// while the first runs is refused as busy, and `channel.cancel`
+    /// stops the first wherever it is.
+    fn channel_generate(&mut self, id: &str) -> Result<Started, ApiError> {
+        let channel = self.channel_of(id)?;
+        if self.presses.is_busy() {
+            return Err(ApiError::new(
+                ErrorCode::Busy,
+                "a Generate is already running; wait for it or stop it".to_owned(),
+            ));
+        }
+        let started = Started {
+            job: self.jobs.mint(),
+            path: channel::segments(&self.dirs, &channel)
+                .to_string_lossy()
+                .into_owned(),
+            output: String::new(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.presses
+            .begin(&started.job, &channel.id, Arc::clone(&stop));
+        // The book holds the same flag the press checks, so a stop that
+        // comes through the API reaches the press and the job's own
+        // state is told the same truth.
+        self.book
+            .start(JobStatus::running(&started.job, &started.path, ""), Arc::clone(&stop));
+        // The slot is let go when the press ends, however it ends: a
+        // guard, so a panic in the making does not hold the one slot
+        // forever.
+        let let_go = LetGo {
+            presses: Arc::clone(&self.presses),
+            job: started.job.clone(),
+        };
+        let (job, channel_id) = (started.job.clone(), channel.id.clone());
+        let (dirs, channel, events) = (self.dirs.clone(), channel, Arc::clone(&self.events));
+        use concat_host::jobs::sched::{Job, Lane};
+        let label = "channel generate";
+        let ticket = concat_host::jobs::scheduler().submit_then(
+            Job::infallible(Lane::Background, move |_| {
+                let _held = let_go;
+                // The fetch says its bytes and the export says its
+                // frames; each is said only as it moves - a stage's
+                // first word, or a share climbed by a hundredth - so
+                // the events stay few enough to be read one by one.
+                let mut last = (-1, -1.0f32);
+                let mut progress = |step: automate::Step| {
+                    let (stage, fraction) = match step {
+                        automate::Step::Fetching { received, total } => {
+                            ("fetch", share_of(received, total))
+                        }
+                        automate::Step::Making => ("make", 0.0),
+                        automate::Step::Exporting { frame, total } => {
+                            ("export", share_of(frame.max(0) as u64, total.max(0) as u64))
+                        }
+                    };
+                    if stage != last.0 || (fraction - last.1).abs() >= 0.01 {
+                        last = (stage, fraction);
+                        events(Event::ChannelProgress {
+                            job: job.clone(),
+                            channel_id: channel_id.clone(),
+                            stage: stage.to_owned(),
+                            fraction,
+                        });
+                    }
+                };
+                let outcome = automate::generate(&dirs, &channel, &stop, &mut progress);
+                drop(progress);
+                let event = match outcome {
+                    Ok(made) => Event::ChannelDone {
+                        job,
+                        channel_id,
+                        source: made.source.name,
+                        project: made.project,
+                        video: made.video.to_string_lossy().into_owned(),
+                    },
+                    Err(fault) => Event::ChannelFailed {
+                        job,
+                        channel_id,
+                        fault: fault_tag(&fault).to_owned(),
+                        message: fault_reason(&fault),
+                        made: fault_made(&fault),
+                    },
+                };
+                events(event);
+            })
+            .label(label),
+            |_| {},
+        );
+        if let Some(concat_host::jobs::sched::End::Refused(why)) = ticket.end() {
+            self.book.abandon(&started.job);
+            // The press never ran, so the slot is not the guard's to let
+            // go: this does.
+            self.presses.end(&started.job);
+            return Err(ApiError::failed(format!(
+                "could not start the {label}: {why:?}"
+            )));
+        }
+        self.jobs.running.push((started.job.clone(), ticket));
+        Ok(started)
+    }
+
+    /// [`Request::ChannelCancel`]: the press named by its job, stopped
+    /// wherever it is. A job that is not a press - an export, a
+    /// transcription, or one that has already ended - is not one to stop,
+    /// and is refused rather than reached.
+    fn channel_cancel(&mut self, job: &str) -> Result<(), ApiError> {
+        self.jobs.reap(&self.book);
+        if !self.presses.stop(job) {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                format!("no press {job} is running"),
+            ));
+        }
+        Ok(())
+    }
+
     /// The open project at `path`, read-only: for an embedder that shows it
     /// as well as editing it through requests - the phone app's preview,
     /// which draws and plays the edit this API holds, so the two never open
@@ -2025,6 +2397,145 @@ fn halt_error(halt: Halt, cancelled: &str) -> ApiError {
     match halt {
         Halt::Cancelled => ApiError::new(ErrorCode::Cancelled, cancelled),
         Halt::Failed(message) => ApiError::failed(message),
+    }
+}
+
+/// The word a channel's fault goes by in [`Event::ChannelFailed`]:
+/// what a caller localizes by, on the pattern the speech job's stages
+/// set. See the event's own docs for what each word means.
+fn fault_tag(fault: &automate::Fault) -> &'static str {
+    match fault {
+        automate::Fault::Cancelled => "cancelled",
+        automate::Fault::NoSources => "noSources",
+        automate::Fault::Exhausted { .. } => "exhausted",
+        automate::Fault::Pool(_) => "pool",
+        automate::Fault::Fetch(_) => "fetch",
+        automate::Fault::Make(_) => "make",
+        automate::Fault::Export { .. } => "export",
+    }
+}
+
+/// The reason a channel's fault carries, when it carries one: the words
+/// the fault's own holder gave, in the API's own way of saying them.
+/// Empty for the faults that say nothing of their own.
+fn fault_reason(fault: &automate::Fault) -> String {
+    match fault {
+        automate::Fault::Pool(why)
+        | automate::Fault::Fetch(why)
+        | automate::Fault::Make(why) => why.clone(),
+        automate::Fault::Export { why, .. } => why.clone(),
+        automate::Fault::Cancelled
+        | automate::Fault::NoSources
+        | automate::Fault::Exhausted { .. } => String::new(),
+    }
+}
+
+/// How many videos the channel had made when its pool ran out: what
+/// the "exhausted" fault alone carries.
+fn fault_made(fault: &automate::Fault) -> usize {
+    match fault {
+        automate::Fault::Exhausted { made } => *made,
+        _ => 0,
+    }
+}
+
+/// A share of a whole, as the launch screen's own line of it is drawn:
+/// a whole of nothing says nothing, and a share outside `0..=1` is
+/// not a share the caller can show.
+fn share_of(done: u64, all: u64) -> f32 {
+    u32::try_from(all)
+        .ok()
+        .filter(|all| *all > 0)
+        .and_then(|all| {
+            let share = done as f64 / f64::from(all);
+            (share >= 0.0 && share <= 1.0).then_some(share as f32)
+        })
+        .unwrap_or(0.0)
+}
+
+/// The one press at a time a channel's Generate runs as: the job's own
+/// name, the channel it is making a video of, and the flag that stops
+/// it wherever it is. See [`Api::presses`] for why one, and not a map.
+///
+/// Held by an `Arc` shared between the API and the thread the press
+/// runs on, so `channel.cancel` - spoken through the API while the
+/// press runs elsewhere - can reach the flag the press checks.
+#[derive(Default)]
+struct Presses {
+    held: Mutex<Option<Pressing>>,
+}
+
+/// The press in the slot: what stopping it needs to know.
+struct Pressing {
+    /// The job's own name, as the caller that started it names it.
+    job: String,
+    /// The channel the press is making a video of, by its id.
+    channel: String,
+    /// The flag that stops the press wherever it is.
+    stop: Arc<AtomicBool>,
+}
+
+impl Presses {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<Pressing>> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether a press is running: a second Generate is refused as
+    /// busy while one is.
+    fn is_busy(&self) -> bool {
+        self.held().is_some()
+    }
+
+    /// Takes the slot for the press named `job` on `channel`, stopped
+    /// by `stop`. The caller has checked [`Presses::is_busy`]: taken on
+    /// top of one, the first press's stop flag is lost, which is why
+    /// the slot is never taken over.
+    fn begin(&self, job: &str, channel: &str, stop: Arc<AtomicBool>) {
+        *self.held() = Some(Pressing {
+            job: job.to_owned(),
+            channel: channel.to_owned(),
+            stop,
+        });
+    }
+
+    /// Lets the slot go when the press named `job` ends, however it
+    /// ends. A job that is not the one held - a stale name, a press
+    /// already gone - ends nothing: the slot is the press's own.
+    fn end(&self, job: &str) {
+        let mut held = self.held();
+        if held.as_ref().is_some_and(|pressing| pressing.job == job) {
+            *held = None;
+        }
+    }
+
+    /// Raises the stop flag of the press named `job`, when it is the
+    /// one running: whether there was one to stop.
+    fn stop(&self, job: &str) -> bool {
+        let held = self.held();
+        let Some(pressing) = held.as_ref() else {
+            return false;
+        };
+        if pressing.job != job {
+            return false;
+        }
+        pressing.stop.store(true, Ordering::Relaxed);
+        true
+    }
+}
+
+/// Lets the slot go when the press ends, however it ends - a guard,
+/// so a panic in the making does not leave the one slot held forever.
+struct LetGo {
+    presses: Arc<Presses>,
+    /// The job whose press the guard lets go.
+    job: String,
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        self.presses.end(&self.job);
     }
 }
 
@@ -4033,5 +4544,315 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// The channels round trip: a channel made, listed with its counts,
+    /// its pool joined and read back with which of it is made, and its
+    /// clips taken out again. The no-repeat record is what makes a clip
+    /// "made", and it is written only by the press - so a clip joined
+    /// and read is never made yet.
+    #[test]
+    fn the_channels_round_trip() {
+        let (mut api, _scratch, _events) = api();
+        assert!(
+            matches!(
+                ok(api.dispatch(Request::ChannelList)),
+                Reply::Channels(held) if held.is_empty()
+            ),
+            "no channels yet"
+        );
+        let made = ok(api.dispatch(Request::ChannelMake {
+            kind: "minecraft".to_owned(),
+            name: "Minecraft clips".to_owned(),
+        }));
+        let Reply::Channel(card) = made else {
+            panic!("a channel, not something else");
+        };
+        assert_eq!((card.clips, card.made), (0, 0));
+        assert_eq!(card.kind, "minecraft");
+
+        let listed = ok(api.dispatch(Request::ChannelList));
+        let Reply::Channels(held) = listed else {
+            panic!("the list, not something else");
+        };
+        assert_eq!(held, vec![card.clone()], "the channel, in the order made");
+
+        // An unknown kind is refused: a channel can only be made of a
+        // kind this build knows, though one of a newer build's kinds
+        // keeps opening - that is the reading side's own rule.
+        let unknown = err(api.dispatch(Request::ChannelMake {
+            kind: "a-new-kind".to_owned(),
+            name: "Whatever".to_owned(),
+        }));
+        assert_eq!(unknown.code, ErrorCode::Invalid);
+        let blank = err(api.dispatch(Request::ChannelMake {
+            kind: "minecraft".to_owned(),
+            name: "  ".to_owned(),
+        }));
+        assert_eq!(blank.code, ErrorCode::Failed, "a blank name is refused");
+
+        // The pool: a link joined (its name derived from the link when
+        // none is given), read back as not-yet-made, then taken out.
+        let joined = ok(api.dispatch(Request::ChannelSourceAdd {
+            id: card.id.clone(),
+            name: String::new(),
+            url: "https://example.com/a-clip.mp4".to_owned(),
+        }));
+        let Reply::Source(source) = joined else {
+            panic!("a clip, not something else");
+        };
+        assert!(
+            source.name.contains("a-clip"),
+            "the name is derived from the link: {}",
+            source.name
+        );
+        let read = ok(api.dispatch(Request::ChannelSources {
+            id: card.id.clone(),
+        }));
+        let Reply::Sources(pool) = read else {
+            panic!("the pool, not something else");
+        };
+        assert_eq!(pool.len(), 1);
+        assert!(!pool[0].made, "never made yet");
+        assert_eq!(pool[0].url, "https://example.com/a-clip.mp4");
+
+        let listed = ok(api.dispatch(Request::ChannelList));
+        let Reply::Channels(held) = listed else {
+            panic!("the list, not something else");
+        };
+        assert_eq!((held[0].clips, held[0].made), (1, 0));
+
+        // A link that is not one is refused at the typing, not the fetch.
+        let refused = err(api.dispatch(Request::ChannelSourceAdd {
+            id: card.id.clone(),
+            name: "a clip".to_owned(),
+            url: "not a link".to_owned(),
+        }));
+        assert_eq!(refused.code, ErrorCode::Failed);
+
+        ok(api.dispatch(Request::ChannelSourceRemove {
+            id: card.id.clone(),
+            source_id: source.id.clone(),
+        }));
+        let read = ok(api.dispatch(Request::ChannelSources {
+            id: card.id.clone(),
+        }));
+        let Reply::Sources(pool) = read else {
+            panic!("the pool, not something else");
+        };
+        assert!(pool.is_empty(), "taken out");
+
+        // A channel that is not there is refused by name, never guessed.
+        let gone = err(api.dispatch(Request::ChannelSources {
+            id: "not-there".to_owned(),
+        }));
+        assert_eq!(gone.code, ErrorCode::NotFound);
+
+        // Renaming is the registry's one line; removal takes the
+        // channel's own state and leaves its made videos, as the
+        // engine's own module does - and the registry then holds none.
+        ok(api.dispatch(Request::ChannelRename {
+            id: card.id.clone(),
+            name: "The clips".to_owned(),
+        }));
+        ok(api.dispatch(Request::ChannelRemove { id: card.id }));
+        assert!(
+            matches!(
+                ok(api.dispatch(Request::ChannelList)),
+                Reply::Channels(held) if held.is_empty()
+            ),
+            "gone"
+        );
+    }
+
+    /// A channel's recipe: read as the clip as it is - zero and zero,
+    /// nothing behind, no words, no music, no effects - set whole, and
+    /// read back as it was set. The owner's own default, held in the
+    /// file the way every setting this app remembers is.
+    #[test]
+    fn a_channels_recipe_round_trips() {
+        let (mut api, _scratch, _events) = api();
+        let made = ok(api.dispatch(Request::ChannelMake {
+            kind: "green-screen".to_owned(),
+            name: "Greens".to_owned(),
+        }));
+        let Reply::Channel(card) = made else {
+            panic!("a channel, not something else");
+        };
+
+        let read = ok(api.dispatch(Request::ChannelRecipeGet {
+            id: card.id.clone(),
+        }));
+        let Reply::Recipe(recipe) = read else {
+            panic!("a recipe, not something else");
+        };
+        assert_eq!(recipe, Recipe::default(), "the clip as it is");
+
+        let tuned = Recipe {
+            width: 1080,
+            height: 1920,
+            fill: false,
+            music_volume: 0.25,
+            clip_volume: 0.9,
+            texts: vec![concat_host::recipe::Overlay {
+                content: "a watermark".to_owned(),
+                ..Default::default()
+            }],
+            effects: vec!["concat.chroma-key".to_owned()],
+            ..Default::default()
+        };
+        ok(api.dispatch(Request::ChannelRecipeSet {
+            id: card.id.clone(),
+            recipe: tuned.clone(),
+        }));
+        let read = ok(api.dispatch(Request::ChannelRecipeGet {
+            id: card.id.clone(),
+        }));
+        let Reply::Recipe(recipe) = read else {
+            panic!("a recipe, not something else");
+        };
+        assert_eq!(recipe, tuned, "what was set is what is held");
+
+        // A slot that is not one is refused; a file that is not there
+        // says so and changes nothing.
+        let slot = err(api.dispatch(Request::ChannelRecipeKeep {
+            id: card.id.clone(),
+            slot: "a-third-slot".to_owned(),
+            file: "/not/there.png".to_owned(),
+        }));
+        assert_eq!(slot.code, ErrorCode::Invalid);
+        let refused = err(api.dispatch(Request::ChannelRecipeKeep {
+            id: card.id.clone(),
+            slot: "background".to_owned(),
+            file: "/not/there.png".to_owned(),
+        }));
+        assert_eq!(refused.code, ErrorCode::Failed);
+    }
+
+    /// A recipe's asset kept: a real picture, probed on the way in,
+    /// becomes the background, and the recipe answers with it set.
+    #[test]
+    fn a_recipes_background_is_kept() {
+        let (mut api, scratch, _events) = api();
+        let made = ok(api.dispatch(Request::ChannelMake {
+            kind: "green-screen".to_owned(),
+            name: "Greens".to_owned(),
+        }));
+        let Reply::Channel(card) = made else {
+            panic!("a channel, not something else");
+        };
+        let picture = scratch.path().join("a background.png");
+        write_png(
+            &picture,
+            640,
+            360,
+            &[0x60, 0x60, 0x60, 0xff].repeat(640 * 360),
+        )
+        .expect("a picture");
+
+        let kept = ok(api.dispatch(Request::ChannelRecipeKeep {
+            id: card.id.clone(),
+            slot: "background".to_owned(),
+            file: picture.to_string_lossy().into_owned(),
+        }));
+        let Reply::Recipe(recipe) = kept else {
+            panic!("a recipe, not something else");
+        };
+        let asset = recipe.background.expect("a background");
+        assert_eq!(asset.kind, AssetKind::Image);
+        assert!(
+            asset.name.starts_with("background."),
+            "the slot's own name: {}",
+            asset.name
+        );
+        // The recipe's own file says it too, and the asset is beside it.
+        let read = ok(api.dispatch(Request::ChannelRecipeGet {
+            id: card.id.clone(),
+        }));
+        let Reply::Recipe(recipe) = read else {
+            panic!("a recipe, not something else");
+        };
+        assert_eq!(recipe.background.expect("held"), asset);
+    }
+
+    /// A press on a channel whose pool holds nothing: the job starts,
+    /// the press ends at once as the "noSources" fault, the job's own
+    /// state says failed with the fault's own words, and the slot is
+    /// let go - a second press is not refused as busy.
+    #[test]
+    fn a_press_on_an_empty_pool_says_no_sources() {
+        let (mut api, _scratch, events) = api();
+        let made = ok(api.dispatch(Request::ChannelMake {
+            kind: "minecraft".to_owned(),
+            name: "Minecraft clips".to_owned(),
+        }));
+        let Reply::Channel(card) = made else {
+            panic!("a channel, not something else");
+        };
+        let started = ok(api.dispatch(Request::ChannelGenerate {
+            id: card.id.clone(),
+        }));
+        let Reply::Started(started) = started else {
+            panic!("a job, not something else");
+        };
+        api.finish();
+        let held = events.lock().expect("events");
+        let Event::ChannelFailed {
+            fault, channel_id, ..
+        } = held.last().expect("the press said how it ended")
+        else {
+            panic!("the last word is the fault, not {:?}", held.last());
+        };
+        assert_eq!(fault, "noSources");
+        assert_eq!(channel_id, card.id);
+        drop(held);
+        let status = api.job_status(&started.job).expect("known").clone();
+        assert_eq!(status.state, JobState::Failed);
+        assert!(
+            status
+                .error
+                .expect("said")
+                .message
+                .contains("holds no clips"),
+            "{}",
+            status.error.expect("said").message
+        );
+        // The slot is let go: the next press is free to run.
+        let second = ok(api.dispatch(Request::ChannelGenerate {
+            id: card.id.clone(),
+        }));
+        let Reply::Started(_) = second else {
+            panic!("a job, not something else");
+        };
+        api.finish();
+    }
+
+    /// The one press at a time: the slot is held while a press runs,
+    /// stopped by its own job's name and by no other, and let go when
+    /// the press ends - even when it ends by a name the caller made up.
+    #[test]
+    fn the_one_press_slot_is_one_at_a_time() {
+        let presses = Arc::new(Presses::default());
+        assert!(!presses.is_busy(), "nothing running");
+        let stop = Arc::new(AtomicBool::new(false));
+        presses.begin("j1", "c1", Arc::clone(&stop));
+        assert!(presses.is_busy(), "the press is in");
+        assert!(!presses.stop("j2"), "another job's name stops nothing");
+        assert!(!stop.load(Ordering::Relaxed));
+        assert!(presses.stop("j1"), "its own name stops it");
+        assert!(stop.load(Ordering::Relaxed));
+        presses.end("j9");
+        assert!(presses.is_busy(), "a stale name ends nothing");
+        presses.end("j1");
+        assert!(!presses.is_busy(), "let go");
+        // The guard lets it go too, and only once.
+        let other = Arc::new(AtomicBool::new(false));
+        presses.begin("j2", "c2", other);
+        let let_go = LetGo {
+            presses: Arc::clone(&presses),
+            job: "j2".to_owned(),
+        };
+        drop(let_go);
+        assert!(!presses.is_busy(), "the guard let it go");
     }
 }

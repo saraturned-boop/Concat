@@ -29,6 +29,7 @@
 use crate::wire::{Command, ShapeStyle, TextStyle, VideoSettings};
 use concat_host::export::Progress;
 use concat_host::media::MediaSummary;
+use concat_host::recipe::Recipe;
 use concat_host::templates::TemplateInfo;
 use concat_host::{AppDirs, ProjectInfo};
 use serde::{Deserialize, Serialize};
@@ -530,6 +531,121 @@ pub enum Request {
         #[serde(default)]
         height: Option<u32>,
     },
+
+    /// The person's channels - one for each thing they make - with how
+    /// many clips each pool holds and how many videos each has made.
+    /// See `concat_host::channel` for what a channel is.
+    #[serde(rename = "channel.list")]
+    ChannelList,
+    /// Makes a channel: a kind of content and a name, and it has its own
+    /// pool, its own recipe and its own made-list from then on. Refuses a
+    /// blank name, and a kind this build does not know.
+    #[serde(rename = "channel.make")]
+    ChannelMake {
+        /// The kind the channel makes, as `ContentType::as_str` spells
+        /// it: "green-screen" or "minecraft".
+        kind: String,
+        /// What the person called the channel.
+        name: String,
+    },
+    /// Gives a channel a new name. Nothing on the disk is named by it -
+    /// its folders are named by its id.
+    #[serde(rename = "channel.rename")]
+    ChannelRename {
+        /// The channel's id.
+        id: String,
+        /// The new name, the person's own words; blank is refused.
+        name: String,
+    },
+    /// Removes a channel: its pool, its recipe and its made-list go with
+    /// it; the videos it already made stay on the disk, as any project
+    /// does.
+    #[serde(rename = "channel.remove")]
+    ChannelRemove {
+        /// The channel's id.
+        id: String,
+    },
+    /// The clips of a channel's pool - the direct download links the
+    /// person listed - with which have been made into a video already,
+    /// and so will never be picked again.
+    #[serde(rename = "channel.sources")]
+    ChannelSources {
+        /// The channel's id.
+        id: String,
+    },
+    /// Adds a clip to a channel's pool: a name and a direct download
+    /// link, fetched from wherever the person has it when Generate is
+    /// pressed. A name is derived from the link when none is given.
+    #[serde(rename = "channel.source.add")]
+    ChannelSourceAdd {
+        /// The channel's id.
+        id: String,
+        /// What the person calls the clip; optional, derived from the
+        /// link when absent or blank.
+        #[serde(default)]
+        name: String,
+        /// The direct download link, an `http` or `https` URL.
+        url: String,
+    },
+    /// Takes a clip out of a channel's pool. Its history stays as it is:
+    /// a clip that was made stays made, and still never picked again.
+    #[serde(rename = "channel.source.remove")]
+    ChannelSourceRemove {
+        /// The channel's id.
+        id: String,
+        /// The clip's id in the pool.
+        source_id: String,
+    },
+    /// Reads the recipe a channel makes every video of: the frame, the
+    /// fill or fit, the background, the texts, the music, the effects,
+    /// the volumes. The whole of the production settings page, as data.
+    #[serde(rename = "channel.recipe.get")]
+    ChannelRecipeGet {
+        /// The channel's id.
+        id: String,
+    },
+    /// Writes the recipe whole, one motion: what this says is what every
+    /// video the channel makes from then on is made of. The default
+    /// recipe is the clip as it is - zero and zero, nothing behind, no
+    /// words, no music, no effects - and this replaces only what it says.
+    #[serde(rename = "channel.recipe.set")]
+    ChannelRecipeSet {
+        /// The channel's id.
+        id: String,
+        /// The recipe, as [`Request::ChannelRecipeGet`] answered it:
+        /// fields left out of the JSON land on their defaults.
+        recipe: Recipe,
+    },
+    /// Copies a chosen file into the recipe's folder as one of its two
+    /// assets - the background behind everything, or the music under it -
+    /// replacing whatever the slot held. The file is probed on the way
+    /// in, so the slot says what the file really is.
+    #[serde(rename = "channel.recipe.keep")]
+    ChannelRecipeKeep {
+        /// The channel's id.
+        id: String,
+        /// The asset's slot: "background" or "music".
+        slot: String,
+        /// The file to copy in, as a path this machine reads.
+        file: String,
+    },
+    /// The one press: a clip of the channel's pool picked at random from
+    /// the ones not yet made, fetched, made into a project under the
+    /// channel's recipe, and written as a video. A job, reported as
+    /// [`Event::ChannelProgress`] and ended by [`Event::ChannelDone`] or
+    /// [`Event::ChannelFailed`]. One press at a time; a second while one
+    /// runs is refused as busy.
+    #[serde(rename = "channel.generate")]
+    ChannelGenerate {
+        /// The channel's id.
+        id: String,
+    },
+    /// Stops the press whose job this names, wherever it is.
+    #[serde(rename = "channel.cancel")]
+    ChannelCancel {
+        /// The job [`Request::ChannelGenerate`] started.
+        job: String,
+    },
 }
 
 /// One template slot and the file that takes it.
@@ -803,6 +919,21 @@ pub enum Reply {
     Captions(Vec<CaptionInfo>),
     /// [`Request::CaptionsEdit`].
     CaptionsEdited(Box<CaptionsEdited>),
+    /// [`Request::ChannelList`]: every channel, in the order they were
+    /// made.
+    Channels(Vec<ChannelCard>),
+    /// [`Request::ChannelMake`]: the channel as it now stands.
+    Channel(ChannelCard),
+    /// [`Request::ChannelSources`]: the clips of the pool, in the order
+    /// they were added.
+    Sources(Vec<SourceInfo>),
+    /// [`Request::ChannelSourceAdd`]: the clip as it now stands in the
+    /// pool.
+    Source(SourceInfo),
+    /// [`Request::ChannelRecipeGet`] and [`Request::ChannelRecipeKeep`]:
+    /// the recipe as it now stands, the whole of the production
+    /// settings as data.
+    Recipe(Recipe),
 }
 
 /// One title's or shape's painted block, in fractions of the frame, before
@@ -824,6 +955,50 @@ pub struct ClipBounds {
     pub offset_x: f64,
     /// The same down the frame, a fraction of its height.
     pub offset_y: f64,
+}
+
+/// One channel of the person's: a thing they make - a Minecraft-clips
+/// channel, a green-screen channel - with its own pool of clips, its own
+/// recipe and its own list of what it has made. See `concat_host::channel`
+/// for the whole of what a channel is.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelCard {
+    /// The channel's id: what every verb about the channel names. Random,
+    /// made once, never reused.
+    pub id: String,
+    /// What the person called it.
+    pub name: String,
+    /// The kind it makes, as `ContentType::as_str` spells it: the recipe
+    /// its channels started from, the mark its card draws.
+    pub kind: String,
+    /// When it was made, as seconds since the epoch.
+    pub created: u64,
+    /// How many clips its pool holds.
+    pub clips: usize,
+    /// How many videos it has made of them; a made clip is never made
+    /// again, so this climbs to `clips` and never past it.
+    pub made: usize,
+}
+
+/// One clip of a channel's pool: a name the person knows it by and the
+/// direct download link it is fetched from, with whether a video of it
+/// has been made already.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceInfo {
+    /// The clip's id: what taking it out of the pool names, and what the
+    /// no-repeat record holds.
+    pub id: String,
+    /// What the person called the clip - the made video's name too.
+    pub name: String,
+    /// The direct download link: an `http` or `https` URL.
+    pub url: String,
+    /// A video of this clip has been made already: it will never be
+    /// picked again.
+    pub made: bool,
 }
 
 /// One card on the Stickers page.
@@ -1552,6 +1727,58 @@ pub enum Event {
         /// Why.
         error: ApiError,
     },
+    /// The one press moved on: where it has got, as a share of the stage
+    /// it is in.
+    #[serde(rename = "channel.progress")]
+    ChannelProgress {
+        /// The job.
+        job: String,
+        /// The channel being made a video of.
+        channel_id: String,
+        /// Where the press is: "fetch" (the clip coming over the
+        /// network), "make" (the project being made) or "export" (the
+        /// video being written). A caller says each in the language the
+        /// person chose.
+        stage: String,
+        /// How far through that stage, `0..=1`.
+        fraction: f32,
+    },
+    /// The one press ended, and the video it made: the project openable
+    /// as any project is, the video beside it, the clip named.
+    #[serde(rename = "channel.done")]
+    ChannelDone {
+        /// The job.
+        job: String,
+        /// The channel the video was made for.
+        channel_id: String,
+        /// The clip the pick chose, by its own name.
+        source: String,
+        /// The project the recipe made of the clip: openable,
+        /// editable, exportable again the way any project is.
+        project: ProjectInfo,
+        /// The written video, beside the project it came from.
+        video: String,
+    },
+    /// The one press did not make a video. The fault is a word a caller
+    /// localizes by - "cancelled", "noSources" (the pool holds no clips
+    /// at all), "exhausted" (every clip has been made already), "pool",
+    /// "fetch", "make" or "export" - and the message, when one is
+    /// carried, is the reason in the API's own words.
+    #[serde(rename = "channel.failed")]
+    ChannelFailed {
+        /// The job.
+        job: String,
+        /// The channel the press was for.
+        channel_id: String,
+        /// The fault, as a word: see the variant's own docs.
+        fault: String,
+        /// The fault's reason, when it has one; empty for the faults
+        /// that carry nothing.
+        message: String,
+        /// For "exhausted": how many videos the channel has made of its
+        /// pool. Zero for the rest.
+        made: usize,
+    },
 }
 
 impl Event {
@@ -1585,7 +1812,10 @@ impl Event {
             | Event::SpeechFailed { job, .. }
             | Event::ReverseProgress { job, .. }
             | Event::ReverseDone { job, .. }
-            | Event::ReverseFailed { job, .. } => job,
+            | Event::ReverseFailed { job, .. }
+            | Event::ChannelProgress { job, .. }
+            | Event::ChannelDone { job, .. }
+            | Event::ChannelFailed { job, .. } => job,
         }
     }
 }

@@ -132,6 +132,18 @@ class FakeEngineBridge(context: Context) : EngineBridge {
             }
         }
         "reverse.cancel" -> JSONObject().also { cancelled += request.getString("job") }
+        "channel.list" -> channelList()
+        "channel.make" -> channelMake(request)
+        "channel.rename" -> channelRename(request)
+        "channel.remove" -> channelRemove(request)
+        "channel.sources" -> channelSources(request)
+        "channel.source.add" -> channelSourceAdd(request)
+        "channel.source.remove" -> JSONObject().also { channelSourceRemove(request) }
+        "channel.recipe.get" -> channelRecipeGet(request)
+        "channel.recipe.set" -> JSONObject().also { channelRecipeSet(request) }
+        "channel.recipe.keep" -> channelRecipeKeep(request)
+        "channel.generate" -> channelGenerate(request)
+        "channel.cancel" -> JSONObject().also { cancelled += request.getString("job") }
         else -> throw Refusal("invalid", "the in-memory engine does not answer $method")
     }
 
@@ -931,6 +943,230 @@ class FakeEngineBridge(context: Context) : EngineBridge {
             .put("duration", duration ?: JSONObject.NULL).put("hasAudio", kind != "image"))
         return id
     }
+
+    // -- the channels: the automation's one press, as data ----------------
+    //
+    // The registry, the pools, the histories and the recipes are files in
+    // the config folder, the shape the real engine's database keeps, so a
+    // debug build's channels survive a restart the way the real ones do.
+    // The press itself is simulated - stages, progress and a written-down
+    // no-repeat - because the making is what the engine is for; the words
+    // of the failure are the in-memory engine's own.
+
+    private val channelsFile = File(config, "fake-channels.json")
+    private val channelsRoot = File(config, "channels").apply { mkdirs() }
+    private val segmentsRoot = File(config, "segments")
+
+    private fun channels(): MutableList<JSONObject> = try {
+        JSONArray(channelsFile.readText()).objectsList().toMutableList()
+    } catch (_: Exception) {
+        mutableListOf()
+    }
+
+    private fun writeChannels(held: List<JSONObject>) {
+        channelsFile.writeText(JSONArray().apply { held.forEach { put(it) } }.toString())
+    }
+
+    private fun channelOf(request: JSONObject): JSONObject =
+        channels().firstOrNull { it.optString("id") == request.getString("id") }
+            ?: throw Refusal("notFound", "there is no channel ${request.optString("id")}")
+
+    private fun poolOf(id: String): MutableList<JSONObject> = try {
+        JSONArray(File(channelsRoot, "$id/sources.json").readText()).objectsList().toMutableList()
+    } catch (_: Exception) {
+        mutableListOf()
+    }
+
+    private fun writePool(id: String, pool: List<JSONObject>) {
+        File(channelsRoot, "$id/sources.json").apply { parentFile?.mkdirs() }.writeText(JSONArray().apply { pool.forEach { put(it) } }.toString())
+    }
+
+    private fun historyOf(id: String): MutableList<String> = try {
+        JSONArray(File(channelsRoot, "$id/history.json").readText()).let { a -> (0 until a.length()).map { a.getString(it) }.toMutableList() }
+    } catch (_: Exception) {
+        mutableListOf()
+    }
+
+    private fun card(channel: JSONObject): JSONObject {
+        val id = channel.getString("id")
+        val pool = poolOf(id)
+        val history = historyOf(id)
+        return JSONObject(channel.toString()).put("clips", pool.size).put("made", history.size)
+    }
+
+    private fun channelList(): JSONArray {
+        val out = JSONArray()
+        channels().forEach { out.put(card(it)) }
+        return out
+    }
+
+    private fun channelMake(request: JSONObject): JSONObject {
+        val kind = request.optString("kind")
+        if (kind != "green-screen" && kind != "minecraft") throw Refusal("invalid", "unknown kind \"$kind\": green-screen or minecraft")
+        val name = request.optString("name").trim()
+        if (name.isEmpty()) throw Refusal("failed", "a channel needs a name")
+        val id = java.lang.Long.toHexString(System.nanoTime() xor (System.currentTimeMillis() shl 21)).take(12)
+        val channel = JSONObject().put("id", id).put("name", name).put("kind", kind).put("created", System.currentTimeMillis() / 1000)
+        File(channelsRoot, id).apply { mkdirs() }
+        val held = channels()
+        held.add(channel)
+        writeChannels(held)
+        return card(channel)
+    }
+
+    private fun channelRename(request: JSONObject): JSONObject {
+        val held = channels()
+        val channel = held.firstOrNull { it.optString("id") == request.getString("id") } ?: throw Refusal("notFound", "there is no channel ${request.optString("id")}")
+        val name = request.optString("name").trim()
+        if (name.isEmpty()) throw Refusal("failed", "a channel needs a name")
+        channel.put("name", name)
+        writeChannels(held)
+        return JSONObject()
+    }
+
+    private fun channelRemove(request: JSONObject): JSONObject {
+        val id = request.getString("id")
+        val held = channels()
+        val channel = held.firstOrNull { it.optString("id") == id } ?: throw Refusal("notFound", "there is no channel $id")
+        held.remove(channel)
+        writeChannels(held)
+        File(channelsRoot, id).deleteRecursively()
+        return JSONObject()
+    }
+
+    private fun channelSources(request: JSONObject): JSONArray {
+        val id = request.getString("id")
+        val history = historyOf(id)
+        val out = JSONArray()
+        poolOf(id).forEach { out.put(JSONObject(it.toString()).put("made", history.contains(it.optString("id")))) }
+        return out
+    }
+
+    private fun channelSourceAdd(request: JSONObject): JSONObject {
+        val id = request.getString("id")
+        channelOf(request)
+        val url = request.optString("url").trim()
+        if (!(url.startsWith("http://") || url.startsWith("https://")) || url.length < 12) throw Refusal("failed", "\"$url\" is not a download link")
+        val name = request.optString("name").trim().ifEmpty { url.substringAfterLast('/').substringBefore('?').ifEmpty { url } }
+        val source = JSONObject()
+            .put("id", java.lang.Long.toHexString(System.nanoTime() xor (System.currentTimeMillis() shl 13)).take(12))
+            .put("name", name).put("url", url)
+        val pool = poolOf(id)
+        pool.add(source)
+        writePool(id, pool)
+        return JSONObject(source.toString()).put("made", false)
+    }
+
+    private fun channelSourceRemove(request: JSONObject) {
+        val id = request.getString("id")
+        channelOf(request)
+        val pool = poolOf(id)
+        val gone = pool.firstOrNull { it.optString("id") == request.getString("sourceId") } ?: throw Refusal("failed", "there is no clip ${request.optString("sourceId")} in the pool")
+        pool.remove(gone)
+        writePool(id, pool)
+    }
+
+    private fun recipeFile(id: String) = File(channelsRoot, "$id/recipe.json")
+
+    private fun channelRecipeGet(request: JSONObject): JSONObject {
+        val id = request.getString("id")
+        channelOf(request)
+        val file = recipeFile(id)
+        return if (file.isFile) JSONObject(file.readText()) else JSONObject()
+    }
+
+    private fun channelRecipeSet(request: JSONObject) {
+        val id = request.getString("id")
+        channelOf(request)
+        recipeFile(id).apply { parentFile?.mkdirs() }.writeText(request.getJSONObject("recipe").toString())
+    }
+
+    private fun channelRecipeKeep(request: JSONObject): JSONObject {
+        val id = request.getString("id")
+        val slot = request.optString("slot")
+        if (slot != "background" && slot != "music") throw Refusal("invalid", "unknown slot \"$slot\": background or music")
+        val source = File(request.getString("file"))
+        if (!source.isFile) throw Refusal("failed", "${source.path} is not there")
+        channelOf(request)
+        val folder = File(channelsRoot, id)
+        // The slot's last file goes, whatever its extension was.
+        folder.listFiles()?.filter { it.name.startsWith(slot) }?.forEach { it.delete() }
+        source.copyTo(File(folder, "$slot.${source.extension.ifEmpty { "dat" }}"), overwrite = true)
+        val recipe = channelRecipeGet(JSONObject(request.toString()))
+        recipe.put(slot, JSONObject().put("name", "$slot.${source.extension.ifEmpty { "dat" }}").put("kind", if (slot == "music") "audio" else "image"))
+        recipeFile(id).writeText(recipe.toString())
+        return recipe
+    }
+
+    /** The one press, simulated: the stages and their shares over a couple of seconds, the no-repeat record written the moment the "video" exists. */
+    private fun channelGenerate(request: JSONObject): JSONObject {
+        val id = request.getString("id")
+        channelOf(request)
+        if (pressing) throw Refusal("busy", "a Generate is already running; wait for it or stop it")
+        val pool = poolOf(id)
+        val history = historyOf(id)
+        val unmade = pool.filter { !history.contains(it.optString("id")) }
+        val job = "j${nextJob++}"
+        pressing = true
+        val segments = File(segmentsRoot, id)
+        thread(name = "fake-channel-$job") {
+            fun send(event: JSONObject) = _events.tryEmit(event.put("job", job).put("channelId", id).toString())
+            fun stopped() = synchronized(this) { cancelled.remove(job) }
+            try {
+                if (pool.isEmpty()) {
+                    send(JSONObject().put("event", "channel.failed").put("fault", "noSources").put("message", "").put("made", 0))
+                    return@thread
+                }
+                if (unmade.isEmpty()) {
+                    send(JSONObject().put("event", "channel.failed").put("fault", "exhausted").put("message", "").put("made", history.size))
+                    return@thread
+                }
+                val source = unmade[Random.nextInt(unmade.size)]
+                val stages = listOf("fetch", "make", "export")
+                for (stage in stages) {
+                    val steps = if (stage == "make") 1 else 4
+                    for (step in 1..steps) {
+                        if (stopped()) {
+                            send(JSONObject().put("event", "channel.failed").put("fault", "cancelled").put("message", "").put("made", 0))
+                            return@thread
+                        }
+                        send(JSONObject().put("event", "channel.progress").put("stage", stage).put("fraction", step.toDouble() / steps))
+                        Thread.sleep(220)
+                    }
+                }
+                // The video exists now: the clip is spent, whatever else.
+                synchronized(this) {
+                    val spent = historyOf(id)
+                    if (!spent.contains(source.optString("id"))) {
+                        spent.add(source.optString("id"))
+                        File(channelsRoot, "$id/history.json").writeText(JSONArray().apply { spent.forEach { put(it) } }.toString())
+                    }
+                }
+                val folder = File(segments, source.optString("name").replace(Regex("[^A-Za-z0-9 _.-]"), "_").ifEmpty { "a made video" })
+                folder.mkdirs()
+                val video = File(folder, "${folder.name}.mp4")
+                video.writeText("made by the in-memory engine, which makes no videos\n")
+                send(
+                    JSONObject().put("event", "channel.done").put("source", source.optString("name"))
+                        .put("video", video.path)
+                        .put(
+                            "project",
+                            JSONObject().put("name", folder.name).put("path", folder.path)
+                                .put("width", 1080).put("height", 1920)
+                                .put("rateNum", 30).put("rateDen", 1).put("canvas", JSONArray().put(0).put(0).put(0).put(255))
+                                .put("openedAt", System.currentTimeMillis()),
+                        ),
+                )
+            } finally {
+                synchronized(this) { pressing = false }
+            }
+        }
+        return JSONObject().put("job", job).put("path", segments.path).put("output", "")
+    }
+
+    /** Whether a Generate is running: one press at a time, as the launch screen holds one. */
+    @Volatile
+    private var pressing = false
 
     // -- export -------------------------------------------------------------
 

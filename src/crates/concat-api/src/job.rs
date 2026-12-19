@@ -149,6 +149,39 @@ impl Book {
                     0.0
                 };
             }
+            Event::ChannelProgress {
+                stage, fraction, ..
+            } => {
+                status.stage = Some(stage.clone());
+                status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
+            }
+            Event::ChannelDone { video, .. } => {
+                status.state = JobState::Done;
+                status.output = video.clone();
+                status.fraction = 1.0;
+            }
+            Event::ChannelFailed { fault, message, .. } => {
+                // The fault's own word carries what a caller localizes
+                // by; the book keeps what a caller asking a job's state
+                // needs, which is the code it ended with and the words it
+                // said.
+                let sentence = if message.is_empty() {
+                    channel_fault_words(fault)
+                } else {
+                    format!("{}: {message}", channel_fault_words(fault))
+                };
+                let error = if fault == "cancelled" {
+                    ApiError::new(ErrorCode::Cancelled, sentence)
+                } else {
+                    ApiError::failed(sentence)
+                };
+                status.state = if error.code == ErrorCode::Cancelled {
+                    JobState::Cancelled
+                } else {
+                    JobState::Failed
+                };
+                status.error = Some(error);
+            }
         }
         if status.state != JobState::Running {
             inner.running.remove(&job);
@@ -199,6 +232,24 @@ impl Book {
             flag.store(true, Ordering::Relaxed);
         }
         inner.running.len()
+    }
+}
+
+/// The one line a channel fault says in the API's own words: what
+/// [`Event::ChannelFailed`]'s fault tag means, for the book's record and
+/// any caller that asks a job's state rather than listening to events.
+/// The tag itself is what a caller localizes by; these words are the
+/// last resort of one that cannot.
+fn channel_fault_words(fault: &str) -> String {
+    match fault {
+        "cancelled" => "The press was cancelled",
+        "noSources" => "The channel's pool holds no clips",
+        "exhausted" => "Every clip of the pool has been made already",
+        "pool" => "The pool would not read",
+        "fetch" => "The clip did not come over the network",
+        "make" => "The project would not be made",
+        "export" => "The video would not write",
+        other => other.to_owned(),
     }
 }
 
@@ -297,5 +348,80 @@ mod tests {
         }
         assert!(book.status("j0").is_none(), "the oldest is forgotten");
         assert!(book.status(&format!("j{FINISHED_KEPT}")).is_some());
+    }
+
+    /// A channel's press is followed like any job: its stages and shares
+    /// while it runs, its video when it lands, the fault's own code and
+    /// words when it does not - and a cancelled press is its own state.
+    #[test]
+    fn a_channels_press_is_followed_end_to_end() {
+        let book = Book::default();
+        begun(&book, "j1");
+        book.record(&Event::ChannelProgress {
+            job: "j1".to_owned(),
+            channel_id: "c1".to_owned(),
+            stage: "fetch".to_owned(),
+            fraction: 0.25,
+        });
+        let running = book.status("j1").expect("known");
+        assert_eq!(running.state, JobState::Running);
+        assert_eq!(running.stage.as_deref(), Some("fetch"));
+        assert!((running.fraction - 0.25).abs() < 1e-9);
+        book.record(&Event::ChannelProgress {
+            job: "j1".to_owned(),
+            channel_id: "c1".to_owned(),
+            stage: "export".to_owned(),
+            fraction: 0.5,
+        });
+        book.record(&Event::ChannelDone {
+            job: "j1".to_owned(),
+            channel_id: "c1".to_owned(),
+            source: "a clip".to_owned(),
+            project: project_info(),
+            video: "/segments/c1/a clip.mp4".to_owned(),
+        });
+        let done = book.status("j1").expect("still known");
+        assert_eq!(done.state, JobState::Done);
+        assert_eq!(done.output, "/segments/c1/a clip.mp4");
+        assert!((done.fraction - 1.0).abs() < 1e-9);
+
+        begun(&book, "j2");
+        book.record(&Event::ChannelFailed {
+            job: "j2".to_owned(),
+            channel_id: "c1".to_owned(),
+            fault: "exhausted".to_owned(),
+            message: String::new(),
+            made: 7,
+        });
+        let failed = book.status("j2").expect("known");
+        assert_eq!(failed.state, JobState::Failed);
+        assert!(failed
+            .error
+            .as_ref()
+            .expect("said")
+            .message
+            .contains("made already"));
+
+        begun(&book, "j3");
+        book.record(&Event::ChannelFailed {
+            job: "j3".to_owned(),
+            channel_id: "c1".to_owned(),
+            fault: "cancelled".to_owned(),
+            message: String::new(),
+            made: 0,
+        });
+        let stopped = book.status("j3").expect("known");
+        assert_eq!(stopped.state, JobState::Cancelled);
+    }
+
+    /// The project a done event carries, as the smallest one there is:
+    /// the book only keeps it, never reads it.
+    fn project_info() -> concat_host::ProjectInfo {
+        serde_json::from_value(serde_json::json!({
+            "name": "a clip", "path": "/segments/c1/a clip",
+            "width": 1080, "height": 1920, "rateNum": 30, "rateDen": 1,
+            "canvas": [0, 0, 0, 255], "openedAt": 0
+        }))
+        .expect("a project")
     }
 }

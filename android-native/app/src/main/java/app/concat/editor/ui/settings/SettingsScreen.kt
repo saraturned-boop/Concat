@@ -60,6 +60,7 @@ import app.concat.editor.models.sizeLabel
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.editor.ModelFacts
 import app.concat.editor.ui.icons.ConcatIcons
+import app.concat.editor.ui.settings.ProductionSection
 import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -108,6 +109,11 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
             Modifier.fillMaxSize().padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // The production settings first: what the app does to every
+            // video it makes of the person's channels, the same page the
+            // first-run choice's follow-up opens on the window. Shown
+            // only when there is a channel to tune.
+            item { ProductionSection() }
             item { Heading(stringResource(R.string.settings_language)) }
             item { LanguageRow() }
             item { Heading(stringResource(R.string.phoneSettings_captionsModels)) }

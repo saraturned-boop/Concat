@@ -125,6 +125,7 @@ impl Scope<'_> {
 /// Every field has a default, and the file is read with those defaults
 /// under any field it does not carry - see the module docs for why both
 /// ends of that are deliberate.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Recipe {
@@ -199,6 +200,7 @@ impl Default for Recipe {
 }
 
 /// One file the recipe keeps, in the recipe's own folder.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Asset {
@@ -214,6 +216,7 @@ pub struct Asset {
 }
 
 /// What an asset is: the three kinds a recipe can hold.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AssetKind {
@@ -226,6 +229,7 @@ pub enum AssetKind {
 }
 
 /// The words of one text overlay, and how they are drawn.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Overlay {

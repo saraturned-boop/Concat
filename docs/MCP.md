@@ -63,6 +63,7 @@ Tools are named for what they do, and their argument schemas are generated from 
 | Keyframes and effects | `keyframe_set`, `keyframe_clear`, `effects_list`, `effect_layer_add`, `effect_key_set` |
 | Anything else | `edit_apply` (any edit command, or a batch of them as one undo step), `edit_undo`, `edit_redo` |
 | Templates | `template_list`, `template_instantiate` |
+| Channels | `channel_list`, `channel_make`, `channel_remove`, `channel_sources`, `channel_source_add`, `channel_recipe_get`, `channel_recipe_set`, `channel_generate` (the one press: a random unmade clip fetched, made and written as a video, reported as events) |
 | Export | `export_start`, `export_status`, `export_wait` (with progress), `export_cancel` |
 | Looking | `preview_frame` (the composited frame as an image), `project_cover` (the project's cover as a PNG), `clips_bounds` (where each title and shape is drawn) |
 

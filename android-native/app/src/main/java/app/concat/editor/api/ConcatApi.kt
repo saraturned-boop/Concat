@@ -177,6 +177,50 @@ class ConcatApi(val engine: EngineBridge) {
         )
     }
 
+    // -- the channels: the automation's one press, and the pool behind it --
+
+    /** `channel.list`: the person's channels, in the order they were made, each with its counts. */
+    suspend fun channelList(): List<ChannelCard> =
+        (request(method("channel.list")) as? JSONArray)?.objects()?.map(ChannelCard::from) ?: emptyList()
+
+    /** `channel.make`: the channel made. [kind] is "green-screen" or "minecraft". */
+    suspend fun channelMake(kind: String, name: String): ChannelCard =
+        ChannelCard.from(request(method("channel.make").put("kind", kind).put("name", name)) as JSONObject)
+
+    suspend fun channelRename(id: String, name: String) = request(method("channel.rename").put("id", id).put("name", name))
+
+    /** `channel.remove`: the channel goes, its made videos staying where they are. */
+    suspend fun channelRemove(id: String) = request(method("channel.remove").put("id", id))
+
+    /** `channel.sources`: the pool, with which of it has been made already. */
+    suspend fun channelSources(id: String): List<SourceInfo> =
+        (request(method("channel.sources").put("id", id)) as? JSONArray)?.objects()?.map(SourceInfo::from) ?: emptyList()
+
+    /** `channel.source.add`: a clip's link joined to the pool; the clip as it now stands. The name is derived from the link when blank. */
+    suspend fun channelSourceAdd(id: String, name: String, url: String): SourceInfo =
+        SourceInfo.from(request(method("channel.source.add").put("id", id).put("name", name).put("url", url)) as JSONObject)
+
+    suspend fun channelSourceRemove(id: String, sourceId: String) =
+        request(method("channel.source.remove").put("id", id).put("sourceId", sourceId))
+
+    /** `channel.recipe.get`: what every video the channel makes is made of. */
+    suspend fun channelRecipe(id: String): Recipe =
+        Recipe.from(request(method("channel.recipe.get").put("id", id)) as JSONObject)
+
+    /** `channel.recipe.set`: the recipe written whole, one motion. */
+    suspend fun channelRecipeSet(id: String, recipe: Recipe) =
+        request(method("channel.recipe.set").put("id", id).put("recipe", recipe.toJson()))
+
+    /** `channel.recipe.keep`: a file copied in as the [slot]'s asset ("background" or "music"); the recipe as it now stands. */
+    suspend fun channelRecipeKeep(id: String, slot: String, file: String): Recipe =
+        Recipe.from(request(method("channel.recipe.keep").put("id", id).put("slot", slot).put("file", file)) as JSONObject)
+
+    /** `channel.generate`: the one press, started; the job's name. One press at a time. */
+    suspend fun channelGenerate(id: String): String =
+        (request(method("channel.generate").put("id", id)) as JSONObject).getString("job")
+
+    suspend fun channelCancel(job: String) = request(method("channel.cancel").put("job", job))
+
     /** The packages of one kind ("effect", "filter", "audio", "transition"), or all. */
     suspend fun catalogue(kind: String? = null): List<PackageInfo> {
         val request = method("catalogue.list").apply { if (kind != null) put("kind", kind) }

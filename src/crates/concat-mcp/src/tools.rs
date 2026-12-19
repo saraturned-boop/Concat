@@ -483,6 +483,66 @@ pub fn catalogue() -> Vec<Tool> {
             Summary,
         ),
         method(
+            "channel_list",
+            "List channels",
+            "The person's channels - one for each thing they make, each with its own pool of clips, its own recipe and its own made-list: `id`, `name`, `kind`, how many `clips` its pool holds and how many videos it has `made` of them. Every channel tool names a channel by its `id`.",
+            "channel.list",
+            Raw,
+        )
+        .reading(),
+        method(
+            "channel_make",
+            "Make a channel",
+            "Makes a channel of a `kind` (\"green-screen\" or \"minecraft\") named `name`, with its own pool, recipe and made-list from then on. A channel of a kind starts from the kind's own recipe when one was tuned. Returns the channel as `channel_list` lists it.",
+            "channel.make",
+            Raw,
+        ),
+        method(
+            "channel_remove",
+            "Remove a channel",
+            "Removes a channel - its pool, its recipe and its made-list go with it. The videos it already made stay on the disk, as any project does. Refuses a channel that is not there.",
+            "channel.remove",
+            Raw,
+        )
+        .destroying(),
+        method(
+            "channel_sources",
+            "List a channel's clips",
+            "The clips of a channel's pool - the direct download links the person listed - in the order they were added: each one's `id`, `name`, `url` and whether a video of it has been `made` already (a made clip is never made again).",
+            "channel.sources",
+            Raw,
+        )
+        .reading(),
+        method(
+            "channel_source_add",
+            "Add a clip to a channel",
+            "Adds a clip to a channel's pool: its direct download `url` (an http or https link) and a `name` (optional - derived from the link when absent or blank). Fetched from wherever the person has it when Generate is pressed.",
+            "channel.source.add",
+            Raw,
+        ),
+        method(
+            "channel_recipe_get",
+            "Read a channel's recipe",
+            "The recipe a channel makes every video of, as data: the frame (`width`/`height`, zero and zero meaning *the clip's own* - the default), `fill` or fit, the `background`, the `texts`, the `music`, the `effects`, the `volumes`. The whole of the production settings, the same ones the window's Production page edits.",
+            "channel.recipe.get",
+            Raw,
+        )
+        .reading(),
+        method(
+            "channel_recipe_set",
+            "Set a channel's recipe",
+            "Writes the recipe whole, one motion: what this says is what every video the channel makes from then on is made of. Send it as `channel_recipe_get` answered it, changed; fields left out land on their defaults - and the default is the clip as it is, untouched.",
+            "channel.recipe.set",
+            Raw,
+        ),
+        method(
+            "channel_generate",
+            "Generate a video",
+            "The one press: a clip of the channel's pool picked at random from the ones not yet made - per-user, never a made clip twice - fetched, made into a project under the channel's recipe, and written as a video beside it. Returns at once with a `job` id; its events say where it has got (\"fetch\", \"make\", \"export\" stages) and how it ended. One press at a time; another while one runs is refused as busy.",
+            "channel.generate",
+            Raw,
+        ),
+        method(
             "export_start",
             "Start an export",
             "Starts rendering an open project's active timeline to `output` (an .mp4 path), as the window's Export does. Returns at once with a `job` id; follow it with `export_wait` or `export_status`. Optional: crf (quality, lower is better, 20 by default), preset (x264 speed, \"medium\"), width/height, rateNum/rateDen, codec (\"h264\", \"hevc\" or \"av1\"), tenBit, colorRange, hdr. One export runs at a time; another is refused as busy.",
@@ -1147,6 +1207,23 @@ mod tests {
                 "template_instantiate",
                 json!({ "template": "/t", "location": "/tmp", "name": "From", "fills": [{ "mediaId": "m1", "file": "/tmp/a.mp4" }] }),
             ),
+            ("channel_list", json!({})),
+            (
+                "channel_make",
+                json!({ "kind": "minecraft", "name": "Minecraft clips" }),
+            ),
+            ("channel_remove", json!({ "id": "abc123def456" })),
+            ("channel_sources", json!({ "id": "abc123def456" })),
+            (
+                "channel_source_add",
+                json!({ "id": "abc123def456", "name": "a clip", "url": "https://example.com/a.mp4" }),
+            ),
+            ("channel_recipe_get", json!({ "id": "abc123def456" })),
+            (
+                "channel_recipe_set",
+                json!({ "id": "abc123def456", "recipe": { "width": 1080, "height": 1920, "fill": true, "musicVolume": 0.5, "clipVolume": 1.0 } }),
+            ),
+            ("channel_generate", json!({ "id": "abc123def456" })),
             (
                 "export_start",
                 json!({ "path": "/tmp/Cut", "output": "/tmp/cut.mp4", "crf": 23, "codec": "h264" }),

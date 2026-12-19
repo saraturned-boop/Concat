@@ -8,14 +8,15 @@
 //! it, so the reference cannot drift from the build it describes.
 
 use crate::message::EditorView;
+use concat_host::recipe::Recipe;
 use concat_host::{ProjectInfo, media::MediaSummary, templates::TemplateInfo};
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Map, Value, json};
 
 use crate::message::{
-    API_VERSION, ApiError, CaptionInfo, CaptionStyleInfo, CaptionsEdited, ClipBounds, Done,
-    ErrorCode, Event, JobStatus, ModelsInfo, PackageInfo, PeaksInfo, Picture, Request, ShapeCard,
-    Started, VersionInfo, Written,
+    API_VERSION, ApiError, CaptionInfo, CaptionStyleInfo, CaptionsEdited, ChannelCard, ClipBounds,
+    Done, ErrorCode, Event, JobStatus, ModelsInfo, PackageInfo, PeaksInfo, Picture, Request,
+    ShapeCard, SourceInfo, Started, VersionInfo, Written,
 };
 
 /// Where the published document lives: the website (ConcatApp/website)
@@ -96,7 +97,8 @@ fn reply_schema(method: &str, generator: &mut SchemaGenerator) -> Option<Value> 
         | "captions.transcribe"
         | "models.download"
         | "speech.speak"
-        | "clips.reverse" => of::<Started>(generator),
+        | "clips.reverse"
+        | "channel.generate" => of::<Started>(generator),
         "models.list" => of::<ModelsInfo>(generator),
         "shapes.list" => of::<Vec<ShapeCard>>(generator),
         "captions.styles" => of::<Vec<CaptionStyleInfo>>(generator),
@@ -106,6 +108,16 @@ fn reply_schema(method: &str, generator: &mut SchemaGenerator) -> Option<Value> 
         "media.filmstrip" => of::<Picture>(generator),
         "media.peaks" => of::<PeaksInfo>(generator),
         "export.status" => of::<JobStatus>(generator),
+        "channel.list" => of::<Vec<ChannelCard>>(generator),
+        "channel.make" => of::<ChannelCard>(generator),
+        "channel.rename"
+        | "channel.remove"
+        | "channel.source.remove"
+        | "channel.recipe.set"
+        | "channel.cancel" => of::<Done>(generator),
+        "channel.sources" => of::<Vec<SourceInfo>>(generator),
+        "channel.source.add" => of::<SourceInfo>(generator),
+        "channel.recipe.get" | "channel.recipe.keep" => of::<Recipe>(generator),
         "preview.frame" => json!({
             "description": "The file written when the request names an `output`; the picture itself when it does not.",
             "oneOf": [of::<Written>(generator), of::<Picture>(generator)]

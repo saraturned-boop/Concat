@@ -267,6 +267,9 @@ sealed interface ApiEvent {
     data class Analysing(override val job: String, val what: String, val fraction: Double) : ApiEvent
     data class Done(override val job: String, val output: String, val width: Int, val height: Int) : ApiEvent
     data class Failed(override val job: String, val code: String, val message: String) : ApiEvent
+    data class ChannelProgress(override val job: String, val channelId: String, val stage: String, val fraction: Double) : ApiEvent
+    data class ChannelDone(override val job: String, val channelId: String, val source: String, val project: ProjectInfo, val video: String) : ApiEvent
+    data class ChannelFailed(override val job: String, val channelId: String, val fault: String, val message: String, val made: Int) : ApiEvent
 
     companion object {
         fun parse(text: String): ApiEvent? {
@@ -285,6 +288,9 @@ sealed interface ApiEvent {
                     val error = json.optJSONObject("error") ?: JSONObject()
                     Failed(job, error.optString("code", "failed"), error.optString("message"))
                 }
+                "channel.progress" -> ChannelProgress(job, json.optString("channelId"), json.optString("stage"), json.optDouble("fraction"))
+                "channel.done" -> ChannelDone(job, json.optString("channelId"), json.optString("source"), ProjectInfo.from(json.optJSONObject("project") ?: JSONObject()), json.optString("video"))
+                "channel.failed" -> ChannelFailed(job, json.optString("channelId"), json.optString("fault"), json.optString("message"), json.optInt("made"))
                 else -> null
             }
         }
@@ -443,6 +449,124 @@ data class TemplateCard(val path: String, val name: String, val width: Int, val 
 
 /** `version`: the build and the contract it speaks. */
 data class VersionInfo(val apiVersion: String, val concat: String, val capabilities: List<String>)
+
+/**
+ * One channel (`channel.list`): a thing the person makes, with its own
+ * pool of clips, its own recipe and its own made-list. [clips] is how
+ * many the pool holds, [made] how many videos have been made of them -
+ * a made clip is never made again, so [made] climbs to [clips] and never
+ * past it.
+ */
+data class ChannelCard(
+    val id: String,
+    val name: String,
+    val kind: String,
+    val created: Long,
+    val clips: Int,
+    val made: Int,
+) {
+    /** Which mark the card draws: 0 the green-screen, 1 the Minecraft, 2 a kind this build does not know but keeps. */
+    val kindIndex get() = when (kind) {
+        "green-screen" -> 0
+        "minecraft" -> 1
+        else -> 2
+    }
+
+    companion object {
+        fun from(json: JSONObject) = ChannelCard(
+            id = json.optString("id"),
+            name = json.optString("name"),
+            kind = json.optString("kind"),
+            created = json.optLong("created"),
+            clips = json.optInt("clips"),
+            made = json.optInt("made"),
+        )
+    }
+}
+
+/** One clip of a channel's pool (`channel.sources`): a name, a direct download link, and whether a video of it has been made already. */
+data class SourceInfo(val id: String, val name: String, val url: String, val made: Boolean) {
+    companion object {
+        fun from(json: JSONObject) = SourceInfo(
+            id = json.optString("id"),
+            name = json.optString("name"),
+            url = json.optString("url"),
+            made = json.optBoolean("made"),
+        )
+    }
+}
+
+/** One file the recipe keeps in its own folder: the background behind everything, or the music under it. */
+data class RecipeAsset(val name: String, val kind: String)
+
+/** One text overlay of the recipe: the words, where they sit, how big, what colour. */
+data class RecipeOverlay(val content: String, val offsetY: Double, val fontSize: Double, val color: List<Int>) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("content", content).put("offsetY", offsetY).put("fontSize", fontSize)
+        .put("color", JSONArray().put(color.getOrElse(0) { 255 }).put(color.getOrElse(1) { 255 }).put(color.getOrElse(2) { 255 }).put(color.getOrElse(3) { 255 }))
+
+    companion object {
+        fun from(json: JSONObject): RecipeOverlay {
+            val colour = json.optJSONArray("color") ?: JSONArray().put(255).put(255).put(255).put(255)
+            return RecipeOverlay(
+                content = json.optString("content"),
+                offsetY = json.optDouble("offsetY"),
+                fontSize = json.optDouble("fontSize", 0.09),
+                color = (0 until colour.length()).map { colour.optInt(it) },
+            )
+        }
+    }
+}
+
+/**
+ * A channel's recipe (`channel.recipe.get`): what the one press does to
+ * every clip it makes a video of. The default is *nothing done* - the
+ * clip as it is, its own shape (zero and zero), its own rate, its own
+ * sound - until the person tunes it here.
+ */
+data class Recipe(
+    val width: Int = 0,
+    val height: Int = 0,
+    val fill: Boolean = true,
+    val background: RecipeAsset? = null,
+    val texts: List<RecipeOverlay> = emptyList(),
+    val music: RecipeAsset? = null,
+    val musicVolume: Double = 0.5,
+    val effects: List<String> = emptyList(),
+    val clipVolume: Double = 1.0,
+) {
+    /** As `channel.recipe.set` takes it, whole. */
+    fun toJson(): JSONObject {
+        val out = JSONObject()
+            .put("width", width).put("height", height).put("fill", fill)
+            .put("musicVolume", musicVolume).put("clipVolume", clipVolume)
+        background?.let { out.put("background", JSONObject().put("name", it.name).put("kind", it.kind)) }
+        out.put("texts", JSONArray().apply { texts.forEach { put(it.toJson()) } })
+        music?.let { out.put("music", JSONObject().put("name", it.name).put("kind", it.kind)) }
+        out.put("effects", JSONArray().apply { effects.forEach { put(it) } })
+        return out
+    }
+
+    companion object {
+        fun from(json: JSONObject): Recipe {
+            fun asset(name: String): RecipeAsset? = json.optJSONObject(name)?.let {
+                RecipeAsset(it.optString("name"), it.optString("kind"))
+            }
+            val texts = json.optJSONArray("texts") ?: JSONArray()
+            return Recipe(
+                width = json.optInt("width"),
+                height = json.optInt("height"),
+                fill = json.optBoolean("fill", true),
+                background = asset("background"),
+                texts = texts.objects().map(RecipeOverlay::from),
+                music = asset("music"),
+                musicVolume = json.optDouble("musicVolume", 0.5),
+                effects = (json.optJSONArray("effects") ?: JSONArray()).let { a -> (0 until a.length()).map { a.optString(it) } },
+                clipVolume = json.optDouble("clipVolume", 1.0),
+            )
+        }
+    }
+}
 
 /**
  * A title's or shape's block as the engine painted it (`clips.bounds`):

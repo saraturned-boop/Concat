@@ -74,6 +74,11 @@ import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.IconAction
 import app.concat.editor.ui.icons.ConcatIcons
+import app.concat.editor.ui.projects.ChannelsRow
+import app.concat.editor.ui.projects.ChannelsViewModel
+import app.concat.editor.ui.projects.AddChannelSheet
+import app.concat.editor.ui.projects.ChannelSheet
+import app.concat.editor.ui.projects.OnboardingOverlay
 import app.concat.editor.ui.secondsLabel
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
@@ -260,15 +265,19 @@ fun ProjectsScreen(
     onOpen: (path: String, tool: String?) -> Unit,
     onSettings: () -> Unit = {},
     model: ProjectsViewModel = viewModel(),
+    channels: ChannelsViewModel = viewModel(),
 ) {
     val ui by model.ui.collectAsStateWithLifecycle()
+    val channelUi by channels.ui.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
     var creating by remember { mutableStateOf<String?>(null) }
     var templates by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<ProjectInfo?>(null) }
     var deleting by remember { mutableStateOf<ProjectInfo?>(null) }
-    LaunchedEffect(Unit) { model.reload() }
+    var channelSheet by remember { mutableStateOf<app.concat.editor.api.ChannelCard?>(null) }
+    var addChannel by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { model.reload(); channels.reload() }
     val shown = ui.projects.filter { query.isBlank() || it.info.name.contains(query.trim(), ignoreCase = true) }
 
     LazyVerticalGrid(
@@ -295,6 +304,22 @@ fun ProjectsScreen(
                 QuickAction(ConcatIcons.Rows, stringResource(R.string.mediaPane_autoCaptions), Modifier.weight(1f)) { creating = "captions" }
                 QuickAction(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), Modifier.weight(1f)) { creating = "speech" }
                 QuickAction(ConcatIcons.Slot, stringResource(R.string.mediaPane_templates), Modifier.weight(1f)) { templates = true }
+            }
+        }
+        // The person's channels, under the quick actions: a card each
+        // with its Generate, and the first-run choice over the whole
+        // screen when no content type was ever chosen. On the phone the
+        // app's own folder is where the app's state lives, so the choice
+        // is the channel it makes, remembered on the phone.
+        if (channelUi.onboarding) {
+            item(span = { GridItemSpan(maxLineSpan) }) { OnboardingOverlay(channels, onTune = onSettings) }
+        } else {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                ChannelsRow(
+                    channels,
+                    onOpenChannel = { channelSheet = it },
+                    onAddChannel = { addChannel = true },
+                )
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -371,6 +396,25 @@ fun ProjectsScreen(
             model.reload()
             onOpen(path, null)
         })
+    }
+    channelSheet?.let { channel ->
+        ChannelSheet(
+            channels,
+            channel,
+            onDismiss = { channelSheet = null },
+            onTune = { channelSheet = null; onSettings() },
+        )
+    }
+    if (addChannel) {
+        AddChannelSheet(channels, onDismiss = { addChannel = false })
+    }
+    channelUi.message?.let { message ->
+        AlertDialog(
+            onDismissRequest = channels::dismissMessage,
+            containerColor = ConcatColors.launchRaised,
+            confirmButton = { TextButton(onClick = channels::dismissMessage) { Text(stringResource(R.string.phoneCommon_ok)) } },
+            text = { Text(message) },
+        )
     }
     ui.message?.let { message ->
         AlertDialog(

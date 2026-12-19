@@ -1123,14 +1123,14 @@ impl StartPane {
 
     /// The sheet's pool, read again: after a clip is joined or taken out,
     /// the list the sheet shows is the pool on the disk.
-    fn sheet_reread(&mut self, studio: &Studio) {
+    fn sheet_reread(&mut self, dirs: &concat_host::dirs::AppDirs) {
         let Some(sheet) = self.channel_sheet.as_mut() else {
             return;
         };
         let channel = sheet.channel.clone();
         sheet.error.clear();
-        match sources::list(&studio.host.dirs, &channel).and_then(|pool| {
-            let history = sources::used(&studio.host.dirs, &channel)?;
+        match sources::list(dirs, &channel).and_then(|pool| {
+            let history = sources::used(dirs, &channel)?;
             Ok((pool, history))
         }) {
             Ok((pool, history)) => sheet.sources = rows_of(&pool, &history),

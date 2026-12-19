@@ -61,6 +61,9 @@ pub enum SettingsMsg {
     /// anything outside the page could have changed it, an import of
     /// a database being the one that does.
     ProductionRefresh,
+    /// Another channel was chosen on the page: its recipe is read and
+    /// the page tunes it from here.
+    ProductionChannelChosen(i32),
     /// The picture's placement row: 0 the fit, 1 the fill.
     ProductionFramingChanged(i32),
     /// The background row's Choose: a picture or a video of the
@@ -1845,7 +1848,7 @@ impl SettingsPane {
             // The Database row: where the one in use lives, and what the
             // app makes. The name of the kind is the first-run choice's
             // own word for it, whatever language the interface is in.
-            database: studio.database_at().to_string_lossy().into(),
+            database: studio.database_at().to_string_lossy().to_string().into(),
             database_content: studio
                 .content_type()
                 .map(content_name)

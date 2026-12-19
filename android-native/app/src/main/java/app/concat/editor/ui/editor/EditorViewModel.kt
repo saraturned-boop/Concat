@@ -723,7 +723,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
     }
 
-    /** A picked SubRip file's subtitles as captions where it times them, one undo step (#918). */
+    /** A SubRip file's subtitles as captions where it times them, one undo step (#918). */
     /** A SubRip file as captions, low on the frame at the middle size. */
     fun importSubtitles(uri: Uri) {
         change(t(R.string.captions_captions)) {
@@ -754,16 +754,12 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     fun export(choice: ExportChoice) {
         val view = _ui.value.view ?: return
         pause()
-        viewModelScope.launch {
-            // The document on disk first: what renders is what was saved.
-            try {
-                api.save(path)
-            } catch (error: Exception) {
-                Log.w(TAG, "save before export failed", error)
-            }
-            exports.start(path, view.name.ifBlank { "Concat" }, view.width, view.height, choice)
-                .onFailure { say(it.message ?: t(R.string.phoneEditor_exportNotStarted)) }
-        }
+        // The whole press runs on the manager's own scope: closing this
+        // screen, leaving the app or losing the activity on the way cannot
+        // stop the save or the render it starts, and how the render ends is
+        // said by the state the sheets watch, not a toast that dies with
+        // the screen.
+        exports.render(path, view.name.ifBlank { "Concat" }, view.width, view.height, choice)
     }
 
     // -- lifecycle --

@@ -91,6 +91,7 @@ import app.concat.editor.api.Clip
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.ProjectView
 import app.concat.editor.concat
+import app.concat.editor.export.ExportState
 import app.concat.editor.ui.components.AccentButton
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.IconAction
@@ -165,6 +166,14 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     var catalogueShelf by remember { mutableStateOf<Shelf?>(null) }
     var catalogueAdjust by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
+    // A finished generation is presented wherever the person is: the
+    // sheet opens itself when the render ends, closed or not while it ran.
+    val exportState by model.exports.state.collectAsStateWithLifecycle()
+    var wasRendering by remember { mutableStateOf(false) }
+    LaunchedEffect(exportState) {
+        if (wasRendering && exportState !is ExportState.Running && !exporting) exporting = true
+        wasRendering = exportState is ExportState.Running
+    }
     var renaming by remember { mutableStateOf(false) }
     var fullscreen by remember { mutableStateOf(false) }
     var inlineEdit by remember { mutableStateOf<String?>(null) }

@@ -325,7 +325,6 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             change(t(R.string.clipInspector_transition)) {
                 val view = apply(Commands.addTransitionClip(packageId, name, start, duration = 1.0))
                 view.createdId?.let { id -> _ui.update { it.copy(selected = id) } }
-                view
             }
             return
         }
@@ -723,7 +722,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
     }
 
-    /** A SubRip file's subtitles as captions where it times them, one undo step (#918). */
+    /** A picked SubRip file's subtitles as captions where it times them, one undo step (#918). */
     /** A SubRip file as captions, low on the frame at the middle size. */
     fun importSubtitles(uri: Uri) {
         change(t(R.string.captions_captions)) {

@@ -10,63 +10,50 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import app.concat.editor.api.Clip
 import app.concat.editor.export.EXPORT_RATES
 import app.concat.editor.export.EXPORT_SIDES
 import app.concat.editor.export.ExportChoice
+import app.concat.editor.export.ExportKind
+import app.concat.editor.export.ExportManager
 import app.concat.editor.export.ExportQuality
+import app.concat.editor.export.ExportState
 import app.concat.editor.models.sizeLabel
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
-import app.concat.editor.export.ExportState
 import app.concat.editor.ui.Palette
 
-/** Settings, then progress and Cancel, then Share: the export from start to end. */
+/** Settings, then the waiting panel, then the finished video with Share and Save to files. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportSheet(model: EditorViewModel, onDismiss: () -> Unit) {
@@ -114,31 +101,114 @@ fun ExportSheet(model: EditorViewModel, onDismiss: () -> Unit) {
                     }
                     Button(onClick = ::start, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.common_export)) }
                 }
-                is ExportState.Running -> {
-                    Text(stringResource(R.string.phoneSheets_exporting, now.title), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    LinearProgressIndicator(progress = { now.fraction }, modifier = Modifier.fillMaxWidth())
-                    Text(stringResource(R.string.phoneSheets_progress, (now.fraction * 100).toInt(), now.stage), color = Palette.muted, fontSize = 12.sp)
-                    Text(stringResource(R.string.phoneSheets_carriesOn), color = Palette.muted, fontSize = 12.sp)
-                    OutlinedButton(onClick = model.exports::cancel, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.common_cancel)) }
-                }
-                is ExportState.Done -> {
-                    Text(stringResource(R.string.phoneSheets_exported), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    Text(now.note ?: stringResource(R.string.phoneExport_savedToMovies), color = Palette.muted, fontSize = 12.sp)
-                    Button(
-                        onClick = { context.startActivity(model.exports.shareIntent(now)) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(stringResource(R.string.phoneSheets_share)) }
-                    OutlinedButton(onClick = close, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneCommon_done)) }
-                }
-                is ExportState.Failed -> {
-                    Text(stringResource(if (now.cancelled) R.string.phoneSheets_cancelled else R.string.phoneSheets_failed), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    if (!now.cancelled) Text(now.message, color = Palette.muted, fontSize = 12.sp)
-                    Button(onClick = { model.exports.dismiss() }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneCommon_back)) }
-                }
+                is ExportState.Running -> ExportRunningBody(now, model.exports::cancel)
+                is ExportState.Done -> ExportDoneBody(now, model.exports, close)
+                is ExportState.Failed -> ExportFailedBody(now, model.exports::dismiss)
             }
             Spacer(Modifier.height(8.dp).navigationBarsPadding())
         }
     }
+}
+
+/**
+ * The app's one generation as a sheet of its own, wherever the person is
+ * when it runs or ends: what the editor's Export sheet shows for a
+ * running, finished or failed generation - and none of the export
+ * settings, which belong to an open project. The launch screen opens it
+ * when a generation ends, and from the line that carries one at work.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ExportStatusSheet(exports: ExportManager, onDismiss: () -> Unit) {
+    val state by exports.state.collectAsStateWithLifecycle()
+    LaunchedEffect(state) { if (state is ExportState.Idle) onDismiss() }
+    ModalBottomSheet(onDismissRequest = { if (state !is ExportState.Running) { exports.dismiss(); onDismiss() } else onDismiss() }) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            when (val now = state) {
+                ExportState.Idle -> {}
+                is ExportState.Running -> ExportRunningBody(now, exports::cancel)
+                is ExportState.Done -> ExportDoneBody(now, exports, { exports.dismiss(); onDismiss() })
+                is ExportState.Failed -> ExportFailedBody(now, { exports.dismiss(); onDismiss() })
+            }
+            Spacer(Modifier.height(8.dp).navigationBarsPadding())
+        }
+    }
+}
+
+/**
+ * The waiting panel: what is being made, how far it has got, the words
+ * that say the person may leave, and the one way it can be stopped. The
+ * percent counts up with the engine's own steps between the two the bar
+ * has, so it moves as one smooth line and not a stair of jumps.
+ */
+@Composable
+fun ExportRunningBody(running: ExportState.Running, onCancel: () -> Unit) {
+    val context = LocalContext.current
+    val shown by animateFloatAsState(
+        targetValue = running.fraction,
+        animationSpec = tween(durationMillis = 250, easing = LinearEasing),
+        label = "render-progress",
+    )
+    Text(
+        stringResource(
+            if (running.kind == ExportKind.Channel) R.string.phoneSheets_making else R.string.phoneSheets_exporting,
+            running.title,
+        ),
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 16.sp,
+    )
+    Text("${(shown * 100).toInt()}%", color = Palette.accent, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+    if (running.fraction <= 0f) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().height(6.dp))
+    } else {
+        LinearProgressIndicator(progress = { shown }, modifier = Modifier.fillMaxWidth().height(6.dp))
+    }
+    Text(running.stageLine(context), color = Palette.muted, fontSize = 12.sp)
+    Text(stringResource(R.string.phoneSheets_carriesOn), color = Palette.muted, fontSize = 12.sp)
+    OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.common_cancel)) }
+}
+
+/**
+ * The finished video presented to the person: its file, where it was put,
+ * and its two ways out - Share, to any app the phone has, and Save to
+ * files, to a place of their own picked in the system picker. What was
+ * published to Movies is already theirs; Done puts the sheet away.
+ */
+@Composable
+fun ExportDoneBody(done: ExportState.Done, exports: ExportManager, onClose: () -> Unit) {
+    val context = LocalContext.current
+    var saved by remember { mutableStateOf(false) }
+    val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { uri ->
+        if (uri != null) {
+            exports.saveTo(done, uri)
+            saved = true
+        }
+    }
+    Text(stringResource(R.string.phoneSheets_exported), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+    Text(done.file.name, fontSize = 13.sp)
+    Text(done.note ?: stringResource(R.string.phoneExport_savedToMovies), color = Palette.muted, fontSize = 12.sp)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { context.startActivity(exports.shareIntent(done)) }, modifier = Modifier.weight(1f)) {
+            Text(stringResource(R.string.phoneSheets_share))
+        }
+        OutlinedButton(onClick = { saveFile.launch(done.file.name) }, modifier = Modifier.weight(1f)) {
+            Text(stringResource(R.string.phoneExport_saveToFiles))
+        }
+    }
+    if (saved) Text(stringResource(R.string.phoneExport_savedToFile), color = Palette.accent, fontSize = 12.sp)
+    OutlinedButton(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneCommon_done)) }
+}
+
+/** How a generation that did not get through is said: what it was, what went wrong, and the way back. */
+@Composable
+fun ExportFailedBody(failed: ExportState.Failed, onBack: () -> Unit) {
+    Text(
+        stringResource(if (failed.cancelled) R.string.phoneSheets_cancelled else R.string.phoneSheets_failed),
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 16.sp,
+    )
+    if (!failed.cancelled) Text(failed.message, color = Palette.muted, fontSize = 12.sp)
+    Button(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneCommon_back)) }
 }
 
 @Composable

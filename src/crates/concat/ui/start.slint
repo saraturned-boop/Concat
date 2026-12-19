@@ -1820,6 +1820,291 @@ component NewsCard inherits Pressable {
     }
 }
 
+// The chroma key's own green, as the green-screen card's mark wears it.
+// Not a theme token: the launch screen owns no green, and this green is
+// a fact of the world - every green screen ever keyed was this colour -
+// rather than a choice of the palette.
+export component GreenScreenMark inherits Rectangle {
+    in property <length> room: 52px;
+
+    width: root.room;
+    height: root.room;
+
+    // The Shorts shape itself, upright, filled with the keying green: the
+    // card says what it is without a word - a green upright frame to key
+    // onto.
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.room * 0.5625 * 0.86;
+        height: root.room * 0.86;
+        border-radius: 5px;
+        background: #00b140;
+        border-width: 1px;
+        border-color: #ffffff40;
+    }
+}
+
+// The Minecraft card's mark: a cube, outlined - the block the whole game
+// is made of, at the size a card's mark wants. Lucide's `box`, drawn on
+// the 24 grid the icon set comes from.
+export component CubeMark inherits Path {
+    in property <length> size: 52px;
+    in property <brush> tint: Theme.fg;
+
+    width: root.size;
+    height: root.size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.tint;
+    stroke-width: root.size * 1.9 / 24;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    commands: "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"
+        + "m3.3 7 8.7 5 8.7-5"
+        + "M12 22V12";
+}
+
+// ── the channels ─────────────────────────────────────────────────────────
+
+// One channel of the person's, as a card on the launch screen: the mark
+// of its kind, its name, its one line of life, and the one verb that is
+// the whole point of a channel - Generate - or, while one is running,
+// where that press has got and the stop for it. The card itself is the
+// door into the channel: opened, its sheet comes up - the clips of its
+// pool, the link that joins it, and the settings of everything it
+// makes.
+component ChannelCard inherits Pressable {
+    in property <ChannelData> channel;
+    callback generate();
+    callback stop();
+    /// The card was clicked: the channel's sheet comes up.
+    callback opened();
+
+    label: root.channel.name;
+    radius: 16px;
+    // One share of whatever the row has, and no less than this: one
+    // channel gets a wide card, four get even ones, and a dozen are
+    // narrow cards rather than cards that scrolled out of reach.
+    min-width: 150px;
+    horizontal-stretch: 1;
+    height: card.preferred-height;
+    background: root.lit || root.down ? Theme.launch-raised : Theme.launch-field;
+
+    card := VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+
+            // The kind's own mark, small: the upright green frame, or the
+            // cube - the same marks the first-run choice's cards draw.
+            if root.channel.kind == 0: GreenScreenMark { room: 34px; }
+            if root.channel.kind == 1: CubeMark { size: 34px; tint: Theme.fg; }
+            if root.channel.kind == 2: Icon {
+                glyph: Glyph.film;
+                size: 26px;
+                weight: 1.8;
+                tint: Theme.fg-dim;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.channel.name;
+                    color: Theme.fg;
+                    font-size: 15px;
+                    font-weight: Theme.weight-title;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Text {
+            text: root.channel.count;
+            color: Theme.fg-dim;
+            font-size: Theme.fs;
+            overflow: elide;
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // The verb, or the running of it. While a press runs, the card
+        // says where it has got and offers the stop - the verb waits
+        // for it, on the pattern a download's row follows.
+        if !root.channel.generating: verb := Pressable {
+            label: I18n.t("channels.generate");
+            height: 38px;
+            radius: 10px;
+            background: verb.down
+                ? Theme.fg.with-alpha(0.82)
+                : verb.lit
+                    ? Theme.fg.with-alpha(0.9)
+                    : Theme.fg;
+
+            animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+
+                Icon {
+                    glyph: Glyph.play;
+                    size: 13px;
+                    weight: 2.4;
+                    tint: Theme.launch-page;
+                }
+
+                Text {
+                    text: I18n.t("channels.generate");
+                    color: Theme.launch-page;
+                    font-size: Theme.fs;
+                    font-weight: Theme.weight-title;
+                    vertical-alignment: center;
+                }
+            }
+
+            clicked => { root.generate(); }
+        }
+
+        if root.channel.generating: VerticalLayout {
+            spacing: 6px;
+
+            Text {
+                text: root.channel.stage == 0
+                    ? I18n.t("channels.fetching")
+                    : root.channel.stage == 1
+                        ? I18n.t("channels.making")
+                        : I18n.t("channels.writing");
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                overflow: elide;
+            }
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.launch-well;
+                clip: true;
+
+                Rectangle {
+                    width: parent.width * Math.max(0.0, Math.min(1.0, root.channel.progress));
+                    height: parent.height;
+                    background: Theme.fg;
+                }
+            }
+
+            // The stop: a press is stopped from its own card, the way a
+            // download is - a quiet word that is the button, on the
+            // pattern the sheet's links are.
+            stop := Pressable {
+                label: I18n.t("channels.stop");
+                height: 22px;
+                background: stop.lit ? Theme.launch-field : Colors.transparent;
+                border-radius: Theme.r-xs;
+
+                Text {
+                    width: parent.width;
+                    text: I18n.t("channels.stop");
+                    color: stop.lit ? Theme.fg : Theme.fg-dim;
+                    font-size: Theme.fs-sm;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                clicked => { root.stop(); }
+            }
+        }
+    }
+
+    clicked => { root.opened(); }
+}
+
+// The tile that adds a channel: not a card of the row's shape - it is
+// the door to making one, and a door is drawn as a lighter thing than
+// what it lets in. The plus of the new-project sheet's own verb, on a
+// card of its own.
+component AddChannelTile inherits Pressable {
+    callback add();
+
+    label: I18n.t("channels.add");
+    width: 148px;
+    height: tile-height.preferred-height;
+    radius: 16px;
+    // A hairline rather than a fill: the row's cards are the things that
+    // are; this is the thing that could be.
+    background: root.lit || root.down ? Theme.launch-raised : Theme.launch-panel;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
+
+    tile-height := VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                glyph: Glyph.plus;
+                size: 22px;
+                weight: 2.2;
+                tint: Theme.fg-dim;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: I18n.t("channels.add");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+
+    clicked => { root.add(); }
+}
+
+// The channels of the person, as a section of the launch screen:
+// the heading, and a row of their cards that shares the width out
+// evenly - one channel gets a wide card, several get even ones, and
+// the tile that adds another rides at the row's end.
+component ChannelsRow inherits Rectangle {
+    in property <[ChannelData]> channels;
+    callback generate(id: string);
+    callback stop(id: string);
+    callback opened(id: string);
+    callback add();
+
+    height: body.preferred-height;
+
+    body := VerticalLayout {
+        spacing: 10px;
+
+        SectionHead {
+            text: I18n.t("channels.yours");
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            for channel in root.channels: ChannelCard {
+                channel: channel;
+                generate => { root.generate(channel.id); }
+                stop => { root.stop(channel.id); }
+                opened => { root.opened(channel.id); }
+            }
+
+            AddChannelTile {
+                width: 148px;
+                add => { root.add(); }
+            }
+        }
+    }
+}
+
 // ── the screen ───────────────────────────────────────────────────────────
 
 // The wide page: a desk's window, from 680px across to a 4K screen.
@@ -2287,291 +2572,6 @@ component NarrowHome inherits Rectangle {
                         clicked => { root.link(item.name); }
                     }
                 }
-            }
-        }
-    }
-}
-
-// The chroma key's own green, as the green-screen card's mark wears it.
-// Not a theme token: the launch screen owns no green, and this green is
-// a fact of the world - every green screen ever keyed was this colour -
-// rather than a choice of the palette.
-export component GreenScreenMark inherits Rectangle {
-    in property <length> room: 52px;
-
-    width: root.room;
-    height: root.room;
-
-    // The Shorts shape itself, upright, filled with the keying green: the
-    // card says what it is without a word - a green upright frame to key
-    // onto.
-    Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: root.room * 0.5625 * 0.86;
-        height: root.room * 0.86;
-        border-radius: 5px;
-        background: #00b140;
-        border-width: 1px;
-        border-color: #ffffff40;
-    }
-}
-
-// The Minecraft card's mark: a cube, outlined - the block the whole game
-// is made of, at the size a card's mark wants. Lucide's `box`, drawn on
-// the 24 grid the icon set comes from.
-export component CubeMark inherits Path {
-    in property <length> size: 52px;
-    in property <brush> tint: Theme.fg;
-
-    width: root.size;
-    height: root.size;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: root.size * 1.9 / 24;
-    stroke-line-cap: round;
-    stroke-line-join: round;
-    commands: "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"
-        + "m3.3 7 8.7 5 8.7-5"
-        + "M12 22V12";
-}
-
-// ── the channels ─────────────────────────────────────────────────────────
-
-// One channel of the person's, as a card on the launch screen: the mark
-// of its kind, its name, its one line of life, and the one verb that is
-// the whole point of a channel - Generate - or, while one is running,
-// where that press has got and the stop for it. The card itself is the
-// door into the channel: opened, its sheet comes up - the clips of its
-// pool, the link that joins it, and the settings of everything it
-// makes.
-component ChannelCard inherits Pressable {
-    in property <ChannelData> channel;
-    callback generate();
-    callback stop();
-    /// The card was clicked: the channel's sheet comes up.
-    callback opened();
-
-    label: root.channel.name;
-    radius: 16px;
-    // One share of whatever the row has, and no less than this: one
-    // channel gets a wide card, four get even ones, and a dozen are
-    // narrow cards rather than cards that scrolled out of reach.
-    min-width: 150px;
-    horizontal-stretch: 1;
-    height: card.preferred-height;
-    background: root.lit || root.down ? Theme.launch-raised : Theme.launch-field;
-
-    card := VerticalLayout {
-        padding: 16px;
-        spacing: 8px;
-
-        HorizontalLayout {
-            spacing: 10px;
-
-            // The kind's own mark, small: the upright green frame, or the
-            // cube - the same marks the first-run choice's cards draw.
-            if root.channel.kind == 0: GreenScreenMark { room: 34px; }
-            if root.channel.kind == 1: CubeMark { size: 34px; tint: Theme.fg; }
-            if root.channel.kind == 2: Icon {
-                glyph: Glyph.film;
-                size: 26px;
-                weight: 1.8;
-                tint: Theme.fg-dim;
-            }
-
-            VerticalLayout {
-                alignment: center;
-                Text {
-                    text: root.channel.name;
-                    color: Theme.fg;
-                    font-size: 15px;
-                    font-weight: Theme.weight-title;
-                    overflow: elide;
-                }
-            }
-        }
-
-        Text {
-            text: root.channel.count;
-            color: Theme.fg-dim;
-            font-size: Theme.fs;
-            overflow: elide;
-        }
-
-        Rectangle { vertical-stretch: 1; }
-
-        // The verb, or the running of it. While a press runs, the card
-        // says where it has got and offers the stop - the verb waits
-        // for it, on the pattern a download's row follows.
-        if !root.channel.generating: verb := Pressable {
-            label: I18n.t("channels.generate");
-            height: 38px;
-            radius: 10px;
-            background: verb.down
-                ? Theme.fg.with-alpha(0.82)
-                : verb.lit
-                    ? Theme.fg.with-alpha(0.9)
-                    : Theme.fg;
-
-            animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
-
-            HorizontalLayout {
-                alignment: center;
-                spacing: 8px;
-
-                Icon {
-                    glyph: Glyph.play;
-                    size: 13px;
-                    weight: 2.4;
-                    tint: Theme.launch-page;
-                }
-
-                Text {
-                    text: I18n.t("channels.generate");
-                    color: Theme.launch-page;
-                    font-size: Theme.fs;
-                    font-weight: Theme.weight-title;
-                    vertical-alignment: center;
-                }
-            }
-
-            clicked => { root.generate(); }
-        }
-
-        if root.channel.generating: VerticalLayout {
-            spacing: 6px;
-
-            Text {
-                text: root.channel.stage == 0
-                    ? I18n.t("channels.fetching")
-                    : root.channel.stage == 1
-                        ? I18n.t("channels.making")
-                        : I18n.t("channels.writing");
-                color: Theme.fg-muted;
-                font-size: Theme.fs;
-                overflow: elide;
-            }
-
-            Rectangle {
-                height: 6px;
-                border-radius: 3px;
-                background: Theme.launch-well;
-                clip: true;
-
-                Rectangle {
-                    width: parent.width * Math.max(0.0, Math.min(1.0, root.channel.progress));
-                    height: parent.height;
-                    background: Theme.fg;
-                }
-            }
-
-            // The stop: a press is stopped from its own card, the way a
-            // download is - a quiet word that is the button, on the
-            // pattern the sheet's links are.
-            stop := Pressable {
-                label: I18n.t("channels.stop");
-                height: 22px;
-                background: stop.lit ? Theme.launch-field : Colors.transparent;
-                border-radius: Theme.r-xs;
-
-                Text {
-                    width: parent.width;
-                    text: I18n.t("channels.stop");
-                    color: stop.lit ? Theme.fg : Theme.fg-dim;
-                    font-size: Theme.fs-sm;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                clicked => { root.stop(); }
-            }
-        }
-    }
-
-    clicked => { root.opened(); }
-}
-
-// The tile that adds a channel: not a card of the row's shape - it is
-// the door to making one, and a door is drawn as a lighter thing than
-// what it lets in. The plus of the new-project sheet's own verb, on a
-// card of its own.
-component AddChannelTile inherits Pressable {
-    callback add();
-
-    label: I18n.t("channels.add");
-    width: 148px;
-    height: tile-height.preferred-height;
-    radius: 16px;
-    // A hairline rather than a fill: the row's cards are the things that
-    // are; this is the thing that could be.
-    background: root.lit || root.down ? Theme.launch-raised : Theme.launch-panel;
-    border-width: 1px;
-    border-color: Theme.line;
-
-    animate background { duration: 120ms; easing: cubic-bezier(0.4, 0, 0.2, 1); }
-
-    tile-height := VerticalLayout {
-        padding: 16px;
-        spacing: 8px;
-
-        HorizontalLayout {
-            alignment: center;
-            Icon {
-                glyph: Glyph.plus;
-                size: 22px;
-                weight: 2.2;
-                tint: Theme.fg-dim;
-            }
-        }
-
-        Text {
-            horizontal-stretch: 1;
-            text: I18n.t("channels.add");
-            color: Theme.fg-muted;
-            font-size: Theme.fs;
-            wrap: word-wrap;
-            horizontal-alignment: center;
-        }
-    }
-
-    clicked => { root.add(); }
-}
-
-// The channels of the person, as a section of the launch screen:
-// the heading, and a row of their cards that shares the width out
-// evenly - one channel gets a wide card, several get even ones, and
-// the tile that adds another rides at the row's end.
-component ChannelsRow inherits Rectangle {
-    in property <[ChannelData]> channels;
-    callback generate(id: string);
-    callback stop(id: string);
-    callback opened(id: string);
-    callback add();
-
-    height: body.preferred-height;
-
-    body := VerticalLayout {
-        spacing: 10px;
-
-        SectionHead {
-            text: I18n.t("channels.yours");
-        }
-
-        HorizontalLayout {
-            spacing: 12px;
-
-            for channel in root.channels: ChannelCard {
-                channel: channel;
-                generate => { root.generate(channel.id); }
-                stop => { root.stop(channel.id); }
-                opened => { root.opened(channel.id); }
-            }
-
-            AddChannelTile {
-                width: 148px;
-                add => { root.add(); }
             }
         }
     }

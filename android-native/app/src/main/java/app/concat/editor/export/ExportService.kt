@@ -29,17 +29,29 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Keeps the process in the foreground while an export renders, so the
- * screen going off or the user leaving the app does not stop it, and shows
- * its progress in a notification with a Cancel action. The render itself
- * runs in the engine; this only watches [ExportManager.state].
- * `mediaProcessing` on API 35, `dataSync` before it.
+ * Keeps the process in the foreground while a generation renders - an
+ * export from the editor or a channel's one press, whatever the content
+ * kind - so the screen going off, the person leaving the app or swiping it
+ * out of the recents does not stop it, and shows its progress in a
+ * notification with a Cancel action. The render itself runs in the engine;
+ * this only watches [ExportManager.state]. `mediaProcessing` on API 35,
+ * `dataSync` before it.
  */
 class ExportService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var watching: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * The app swiped out of the recents: the generation carries on. A stop
+     * here would end a render half-made; the service and its notification
+     * stay until the file is written, and stopping is asked for by the
+     * Cancel action alone.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Deliberately nothing.
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val exports = concat.exports
@@ -49,12 +61,12 @@ class ExportService : Service() {
         }
         channel()
         val running = exports.state.value as? ExportState.Running
-        startInForeground(progress(running?.title ?: getString(R.string.common_export), running?.stage ?: "starting", running?.fraction ?: 0f))
+        startInForeground(progress(running))
         if (watching == null) {
             watching = scope.launch {
                 exports.state.collect { state ->
                     when (state) {
-                        is ExportState.Running -> notify(progress(state.title, state.stage, state.fraction))
+                        is ExportState.Running -> notify(progress(state))
                         is ExportState.Done -> end(finished(state.title, state.note ?: getString(R.string.phoneExport_savedToMovies)))
                         is ExportState.Failed -> end(finished(state.title, if (state.cancelled) getString(R.string.phoneExport_cancelled) else state.message))
                         ExportState.Idle -> end(null)
@@ -106,7 +118,16 @@ class ExportService : Service() {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    private fun progress(title: String, stage: String, fraction: Float): Notification {
+    /** The generation's own words while it runs: what is being made, and where it has got. */
+    private fun progress(running: ExportState.Running?): Notification {
+        val title = running?.let {
+            getString(
+                if (it.kind == ExportKind.Channel) R.string.phoneSheets_making else R.string.phoneSheets_exporting,
+                it.title,
+            )
+        } ?: getString(R.string.common_export)
+        val stage = running?.stageLine(this) ?: "starting"
+        val fraction = running?.fraction ?: 0f
         val cancel = PendingIntent.getService(
             this, 1,
             Intent(this, ExportService::class.java).setAction(ACTION_CANCEL),
@@ -114,7 +135,7 @@ class ExportService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle(getString(R.string.phoneSheets_exporting, title))
+            .setContentTitle(title)
             .setContentText(getString(R.string.phoneSheets_progress, (fraction * 100).toInt(), stage))
             .setProgress(1000, (fraction * 1000).toInt(), fraction <= 0f)
             .setOngoing(true)

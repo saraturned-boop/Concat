@@ -4,16 +4,17 @@
 package app.concat.editor.export
 
 import kotlin.math.pow
+import kotlin.math.round
 import android.content.ContentValues
 import app.concat.editor.R
 import android.content.Context
-import androidx.annotation.StringRes
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import app.concat.editor.api.ApiEvent
@@ -34,7 +35,23 @@ enum class ExportQuality(val crf: Int, val preset: String, @StringRes val label:
 }
 
 /**
- * What the export sheet chose: the short side of the frame (the timeline's
+ * What a generation is being made of: an edit rendered out of the editor,
+ * or a channel's one press. Whatever the content kind, a generation is the
+ * same three things - a job the engine runs, events that say how far, a
+ * video file at the end - so the waiting surfaces, the notification and
+ * the finished presentation are one code path for them all. A new kind of
+ * content joins by starting its job here the same way.
+ */
+enum class ExportKind {
+    /** The editor's Export: `export.run` on an open project. */
+    Export,
+
+    /** A channel's Generate: `channel.generate`, the one press. */
+    Channel,
+}
+
+/**
+ * What a file comes out as: the short side of the frame (the timeline's
  * shape kept), the frame rate (null for the timeline's own), and the quality.
  */
 data class ExportChoice(val shortSide: Int, val fps: Int?, val quality: ExportQuality) {
@@ -63,22 +80,49 @@ val EXPORT_RATES = listOf(24, 25, 30, 50, 60)
 
 sealed interface ExportState {
     data object Idle : ExportState
-    data class Running(val job: String, val title: String, val stage: String, val fraction: Float) : ExportState
+
+    /** One generation at work. [channelId] names the channel, when the press is one of its. */
+    data class Running(
+        val job: String,
+        val title: String,
+        val stage: String?,
+        val fraction: Float,
+        val kind: ExportKind = ExportKind.Export,
+        val channelId: String? = null,
+    ) : ExportState {
+        /** The stage as the waiting surfaces say it: the engine's own word for an export, the press's own words for a channel. */
+        fun stageLine(context: Context): String = when (kind) {
+            ExportKind.Export -> stage ?: "starting"
+            ExportKind.Channel -> when (stage) {
+                "fetch" -> context.getString(R.string.channels_fetching)
+                "make" -> context.getString(R.string.channels_making)
+                "export" -> context.getString(R.string.channels_writing)
+                else -> context.getString(R.string.channels_generate)
+            }
+        }
+    }
+
     data class Done(val title: String, val file: File, val published: Uri?, val note: String?) : ExportState
     data class Failed(val title: String, val message: String, val cancelled: Boolean) : ExportState
 }
 
 /**
- * The one export a process runs, as the sheet and the foreground service
- * both see it: `export.run`, then the job's events, then the file
- * published to Movies/Concat. Lives in the application, so it outlives
- * the editor screen and the activity.
+ * The one generation the app runs, whatever its content kind: the
+ * editor's export and a channel's one press alike. `export.run` or
+ * `channel.generate`, then the job's events, then the video published to
+ * Movies/Concat and presented to be saved and shared. Lives in the
+ * application and runs on its scope, so it outlives the editor screen, the
+ * activity and every view model: nothing a person can do on their way
+ * out - closing the screen, leaving the app, swiping it out of the
+ * recents - stops a generation; only [cancel] does, which is asked for.
+ * The foreground service holds the process from before the first engine
+ * call until the file is written.
  */
 class ExportManager(private val context: Context, private val api: ConcatApi, private val scope: CoroutineScope) {
     private val _state = MutableStateFlow<ExportState>(ExportState.Idle)
     val state: StateFlow<ExportState> = _state
 
-    /** Events for a job whose `export.run` reply has not come back yet. */
+    /** Events for a job whose start reply has not come back yet. */
     private val early = HashMap<String, ApiEvent>()
 
     init {
@@ -95,15 +139,32 @@ class ExportManager(private val context: Context, private val api: ConcatApi, pr
             return@synchronized
         }
         when (event) {
-            is ApiEvent.Progress -> _state.value = running.copy(
-                stage = event.stage,
-                fraction = if (event.total > 0) (event.frame.toFloat() / event.total).coerceIn(0f, 1f) else running.fraction,
-            )
-            is ApiEvent.Analysing -> _state.value = running.copy(stage = event.what, fraction = event.fraction.toFloat())
+            is ApiEvent.Progress -> {
+                val now = if (event.total > 0) (event.frame.toFloat() / event.total).coerceIn(0f, 1f) else running.fraction
+                _state.value = running.copy(stage = event.stage, fraction = round(now * 200f) / 200f)
+            }
+            is ApiEvent.Analysing -> _state.value = running.copy(stage = event.what, fraction = round(event.fraction.toFloat() * 200f) / 200f)
             is ApiEvent.Done -> finish(running.title, File(event.output))
             is ApiEvent.Failed -> _state.value =
                 ExportState.Failed(running.title, event.message, cancelled = event.code == "cancelled")
+            is ApiEvent.ChannelProgress -> _state.value = running.copy(stage = event.stage, fraction = round(event.fraction.toFloat() * 200f) / 200f)
+            is ApiEvent.ChannelDone -> finish(File(event.video).nameWithoutExtension, File(event.video))
+            is ApiEvent.ChannelFailed -> _state.value = ExportState.Failed(
+                running.title,
+                faultLine(event),
+                cancelled = event.fault == "cancelled",
+            )
         }
+    }
+
+    /** A channel press's failure, as the window's launch screen says it: what went wrong, in the language chosen. */
+    private fun faultLine(event: ApiEvent.ChannelFailed): String = when (event.fault) {
+        "noSources" -> context.getString(R.string.channels_noClips)
+        "exhausted" -> context.getString(R.string.channels_allMade, event.made)
+        "fetch" -> context.getString(R.string.channels_wouldNotFetch, event.message)
+        "make" -> context.getString(R.string.channels_wouldNotMake, event.message)
+        "export" -> context.getString(R.string.channels_wouldNotExport, event.message)
+        else -> event.message.ifEmpty { event.fault }
     }
 
     /** The sheet's last choice, kept between exports and launches. */
@@ -120,7 +181,71 @@ class ExportManager(private val context: Context, private val api: ConcatApi, pr
                 .putInt("side", choice.shortSide).putInt("fps", choice.fps ?: 0).putString("quality", choice.quality.name).apply()
         }
 
-    /** Starts rendering [path] as [choice] says; the frame keeps the timeline's shape. */
+    /**
+     * The editor's one press of its Export button: the document written as
+     * it stands, then the render begun - all on the manager's own scope,
+     * so closing the screen, leaving the app or losing the activity on the
+     * way cannot stop the press. The service is asked for before anything,
+     * so the process is held in the foreground from before the document is
+     * written to the end. A failure to begin is a Failed state, not a
+     * toast that dies with the screen.
+     */
+    fun render(path: String, title: String, width: Int, height: Int, choice: ExportChoice) {
+        hold()
+        scope.launch {
+            try {
+                // The document on disk first: what renders is what was saved.
+                api.save(path)
+            } catch (error: Exception) {
+                Log.w(TAG, "save before export failed", error)
+            }
+            start(path, title, width, height, choice).onFailure { error -> refused(title, error) }
+        }
+    }
+
+    /**
+     * A channel's one press of its Generate: the same protection and the
+     * same presentation as an export - the service first, the job on the
+     * manager's scope, the finished video presented to be saved and
+     * shared wherever the person is. False at once when another generation
+     * already runs, with nothing begun.
+     */
+    fun startChannel(channelId: String, name: String): Boolean {
+        if (_state.value is ExportState.Running) return false
+        hold()
+        scope.launch {
+            try {
+                val job = api.channelGenerate(channelId)
+                val caught = synchronized(this@ExportManager) {
+                    _state.value = ExportState.Running(job, name, null, 0f, ExportKind.Channel, channelId)
+                    early.remove(job)
+                }
+                caught?.let(::handle)
+            } catch (error: Exception) {
+                refused(name, error)
+            }
+        }
+        return true
+    }
+
+    /**
+     * A failure to begin, said as a Failed state unless a generation is
+     * running: that one's own word wins over a start that was refused.
+     */
+    private fun refused(title: String, error: Exception) {
+        if (_state.value is ExportState.Running) return
+        _state.value = ExportState.Failed(
+            title,
+            error.message ?: context.getString(R.string.phoneEditor_exportNotStarted),
+            cancelled = false,
+        )
+    }
+
+    /**
+     * Starts rendering [path] as [choice] says; the frame keeps the timeline's shape.
+     * The service is asked for first, so even the call that names the job
+     * runs with the process held in the foreground.
+     */
     suspend fun start(path: String, title: String, width: Int, height: Int, choice: ExportChoice): Result<Unit> {
         if (_state.value is ExportState.Running) return Result.failure(IllegalStateException(context.getString(R.string.phoneExport_alreadyRunning)))
         val (w, h) = sized(width, height, choice.shortSide)
@@ -129,16 +254,28 @@ class ExportManager(private val context: Context, private val api: ConcatApi, pr
         val safe = title.replace(Regex("[^A-Za-z0-9 _-]"), "_").ifBlank { "Concat" }
         val output = File(dir, "$safe-${System.currentTimeMillis()}.mp4")
         return try {
+            hold()
             val job = api.exportRun(path, output.absolutePath, w, h, choice.quality.crf, choice.quality.preset, choice.fps)
             val caught = synchronized(this) {
                 _state.value = ExportState.Running(job, title, "starting", 0f)
                 early.remove(job)
             }
             caught?.let(::handle)
-            ContextCompat.startForegroundService(context, Intent(context, ExportService::class.java))
             Result.success(Unit)
         } catch (error: Exception) {
             Result.failure(error)
+        }
+    }
+
+    /** The service held before the engine is asked for anything: the notification says a generation is coming. */
+    private fun hold() {
+        try {
+            ContextCompat.startForegroundService(context, Intent(context, ExportService::class.java))
+        } catch (error: Exception) {
+            // The app is not in the foreground to be allowed to start it
+            // (a generation begun from a place it may not be); the render
+            // runs on regardless, only without the notification's shelter.
+            Log.w(TAG, "the service would not start", error)
         }
     }
 
@@ -146,7 +283,7 @@ class ExportManager(private val context: Context, private val api: ConcatApi, pr
         val running = _state.value as? ExportState.Running ?: return
         scope.launch {
             try {
-                api.exportCancel(running.job)
+                if (running.kind == ExportKind.Channel) api.channelCancel(running.job) else api.exportCancel(running.job)
             } catch (error: Exception) {
                 Log.w(TAG, "cancel refused", error)
             }
@@ -210,7 +347,23 @@ class ExportManager(private val context: Context, private val api: ConcatApi, pr
         return uri
     }
 
-    /** The share sheet for a finished export: its gallery entry, or the app's own copy. */
+    /**
+     * Copies the finished video into [into], the place the person picked
+     * among their own files: the picker's own name for it, not the app's.
+     */
+    fun saveTo(done: ExportState.Done, into: Uri) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                context.contentResolver.openOutputStream(into)?.use { out ->
+                    done.file.inputStream().use { it.copyTo(out, 1 shl 20) }
+                } ?: error("the picker would not open the place chosen")
+            } catch (error: Exception) {
+                Log.w(TAG, "could not save ${done.file.name} to the files", error)
+            }
+        }
+    }
+
+    /** The share sheet for a finished video: its gallery entry, or the app's own copy. */
     fun shareIntent(done: ExportState.Done): Intent {
         val uri = done.published
             ?: FileProvider.getUriForFile(context, "${context.packageName}.files", done.file)

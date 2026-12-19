@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -70,9 +71,12 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.concat.editor.api.ProjectInfo
 import app.concat.editor.concat
+import app.concat.editor.export.ExportKind
+import app.concat.editor.export.ExportState
 import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.IconAction
+import app.concat.editor.ui.editor.ExportStatusSheet
 import app.concat.editor.ui.icons.ConcatIcons
 import app.concat.editor.ui.projects.ChannelsRow
 import app.concat.editor.ui.projects.ChannelsViewModel
@@ -277,6 +281,19 @@ fun ProjectsScreen(
     var deleting by remember { mutableStateOf<ProjectInfo?>(null) }
     var channelSheet by remember { mutableStateOf<app.concat.editor.api.ChannelCard?>(null) }
     var addChannel by remember { mutableStateOf(false) }
+    // The app's one generation, as the launch screen carries it: a line
+    // while one runs outside the editor, and its outcome presented as a
+    // sheet wherever the person is when it ends.
+    val app = LocalContext.current.concat
+    val exportState by app.exports.state.collectAsStateWithLifecycle()
+    var presenting by remember { mutableStateOf(false) }
+    LaunchedEffect(exportState) {
+        // Presented when it ends, and when the person comes back to an end
+        // they have not seen (the notification's own way in): a generation
+        // that is Done or Failed has always been put away by whichever
+        // sheet showed it, so one sitting there was never shown.
+        if (exportState !is ExportState.Running && exportState !is ExportState.Idle && !presenting) presenting = true
+    }
     LaunchedEffect(Unit) { model.reload(); channels.reload() }
     val shown = ui.projects.filter { query.isBlank() || it.info.name.contains(query.trim(), ignoreCase = true) }
 
@@ -320,6 +337,16 @@ fun ProjectsScreen(
                     onOpenChannel = { channelSheet = it },
                     onAddChannel = { addChannel = true },
                 )
+            }
+        }
+        // An export at work beneath the person's other things: one line,
+        // a thin bar, opened by a tap into the sheet. A channel's own
+        // press says its progress in its card; the editor's export says
+        // it here, for whoever left the editor while it ran.
+        val rendering = exportState as? ExportState.Running
+        if (rendering != null && rendering.kind == ExportKind.Export) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                ExportBanner(rendering, onOpen = { presenting = true })
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -408,6 +435,9 @@ fun ProjectsScreen(
     if (addChannel) {
         AddChannelSheet(channels, onDismiss = { addChannel = false })
     }
+    if (presenting) {
+        ExportStatusSheet(app.exports, onDismiss = { presenting = false })
+    }
     channelUi.message?.let { message ->
         AlertDialog(
             onDismissRequest = channels::dismissMessage,
@@ -492,6 +522,35 @@ private fun SearchField(query: String, onChange: (String) -> Unit) {
             }
         },
     )
+}
+
+/**
+ * An export at work beneath the projects: the one line that says what is
+ * being made and how far, in the same voice as a channel's card, opened
+ * by a tap into the full waiting sheet.
+ */
+@Composable
+private fun ExportBanner(running: ExportState.Running, onOpen: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(Radii.lg)).background(ConcatColors.launchPanel)
+            .clickable(onClickLabel = stringResource(R.string.phoneSheets_exporting, running.title), onClick = onOpen)
+            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                stringResource(R.string.phoneSheets_exporting, running.title),
+                style = ConcatType.label.copy(fontSize = ConcatType.body.fontSize),
+                color = ConcatColors.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(Spacing.sm))
+            Text("${(running.fraction * 100).toInt()}%", style = ConcatType.caption, color = ConcatColors.accent)
+        }
+        Spacer(Modifier.height(4.dp))
+        LinearProgressIndicator(progress = { running.fraction }, modifier = Modifier.fillMaxWidth().height(4.dp))
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)

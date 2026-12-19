@@ -645,9 +645,7 @@ mod tests {
                     .find_map(|line| line.strip_prefix("Range: bytes="))
                     .and_then(|range| range.trim_end_matches('-').parse::<usize>().ok());
                 let (status, slice) = match from {
-                    Some(from) if from < served.len() => {
-                        ("206 Partial Content", &served[from..])
-                    }
+                    Some(from) if from < served.len() => ("206 Partial Content", &served[from..]),
                     _ => ("200 OK", &served[..]),
                 };
                 let _ = write!(

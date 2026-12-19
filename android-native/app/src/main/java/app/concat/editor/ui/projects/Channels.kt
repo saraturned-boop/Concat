@@ -45,6 +45,8 @@ import app.concat.editor.api.ApiEvent
 import app.concat.editor.api.ChannelCard
 import app.concat.editor.api.SourceInfo
 import app.concat.editor.concat
+import app.concat.editor.export.ExportKind
+import app.concat.editor.export.ExportState
 import app.concat.editor.ui.components.ChoiceChip
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.icons.ConcatIcons
@@ -66,54 +68,42 @@ import kotlinx.coroutines.launch
  *
  * The one press is the API's `channel.generate`: a clip of the pool
  * picked at random from the ones not yet made, fetched, made into a
- * project, written as a video. One press at a time, as the window's own
- * launch screen holds one; the events of the running press are read
- * here, and its outcome is said in the language chosen.
+ * project, written as a video. The press runs in the app's one generation
+ * manager, beside the editor's export: it starts there, it is held in the
+ * foreground there, and its finished video is presented there, to be
+ * saved and shared, wherever the person is when it ends. The card reads
+ * the press's progress from the manager, so it carries on saying where it
+ * has got however the person moves about; this model keeps the counts the
+ * events change.
  */
 class ChannelsViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application.concat
     private val _ui = MutableStateFlow(ChannelsUi())
     val ui: StateFlow<ChannelsUi> = _ui
 
-    /** The running press's job name, as the stop names it. */
-    private var job: String? = null
-
     init {
-        // The press reports as it goes: where it has got, and how it ended.
+        // A press ends: the counts of made videos have moved, whatever
+        // surface was watching. How it ended is presented by the manager.
         viewModelScope.launch {
             app.api.events.collect { event ->
                 when (event) {
-                    is ApiEvent.ChannelProgress -> _ui.update {
-                        it.copy(generating = event.channelId, stage = event.stage, fraction = event.fraction)
-                    }
-                    is ApiEvent.ChannelDone -> {
-                        _ui.update {
-                            it.copy(
-                                generating = null,
-                                stage = null,
-                                message = getApplication<Application>()
-                                    .getString(R.string.channels_videoMade, event.source, event.video),
-                            )
-                        }
-                        reload()
-                    }
-                    is ApiEvent.ChannelFailed -> {
-                        val context = getApplication<Application>()
-                        val words = when (event.fault) {
-                            "cancelled" -> null // The person asked; nothing is said.
-                            "noSources" -> context.getString(R.string.channels_noClips)
-                            "exhausted" -> context.getString(R.string.channels_allMade, event.made)
-                            "fetch" -> context.getString(R.string.channels_wouldNotFetch, event.message)
-                            "make" -> context.getString(R.string.channels_wouldNotMake, event.message)
-                            "export" -> context.getString(R.string.channels_wouldNotExport, event.message)
-                            else -> event.message.ifEmpty { event.fault }
-                        }
-                        _ui.update {
-                            it.copy(generating = null, stage = null, message = words ?: it.message)
-                        }
-                        reload()
-                    }
+                    is ApiEvent.ChannelDone, is ApiEvent.ChannelFailed -> reload()
                     else -> {}
+                }
+            }
+        }
+        // The press as the manager holds it, for the card: which channel,
+        // and where its video has got. Reading it there keeps the card
+        // saying it however the screens come and go around the press.
+        viewModelScope.launch {
+            app.exports.state.collect { state ->
+                val running = state as? ExportState.Running
+                _ui.update {
+                    it.copy(
+                        generating = if (running is ExportState.Running && running.kind == ExportKind.Channel) running.channelId else null,
+                        stage = running?.stage,
+                        fraction = running?.fraction?.toDouble() ?: 0.0,
+                    )
                 }
             }
         }
@@ -131,27 +121,20 @@ class ChannelsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /** One press on a channel's Generate: the job starts, the card says where it has got. */
+    /**
+     * One press on a channel's Generate: the generation manager starts and
+     * holds it, and the finished video is presented from there. Another
+     * generation already running is said, with nothing begun.
+     */
     fun generate(channel: ChannelCard) {
-        viewModelScope.launch {
-            try {
-                job = app.api.channelGenerate(channel.id)
-                _ui.update { it.copy(generating = channel.id, stage = null, fraction = 0.0) }
-            } catch (error: Exception) {
-                _ui.update { it.copy(message = error.message) }
-            }
+        if (!app.exports.startChannel(channel.id, channel.name)) {
+            _ui.update { it.copy(message = getApplication<Application>().getString(R.string.phoneExport_alreadyRunning)) }
         }
     }
 
     /** The stop of the press that is running: the person asked, and nothing is said when it stops. */
     fun cancel() {
-        val job = job ?: return
-        viewModelScope.launch {
-            try {
-                app.api.channelCancel(job)
-            } catch (_: Exception) {
-            }
-        }
+        app.exports.cancel()
     }
 
     /** Makes a channel of `kind`, named `name` - the first-run choice's own channel arrives this way too. */

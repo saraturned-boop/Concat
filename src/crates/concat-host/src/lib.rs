@@ -57,6 +57,7 @@ pub mod preview;
 mod project_save_tests;
 pub mod projects;
 pub mod proxy;
+pub mod publish;
 pub mod recipe;
 pub mod record;
 pub mod reverse;

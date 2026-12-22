@@ -1,837 +1,523 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 
-//! Fetches a shared video URL (Google Drive, Dropbox, direct HTTP) at its original uploaded quality.
+//! Fetches a listed source clip at its **original** quality: the exact
+//! bytes that were uploaded, never a web preview, never a transcoded
+//! `videoplayback` stream, and never an HTML page saved under a `.mp4`
+//! name.
 //!
-//! Google Drive in particular never serves "higher quality" by re-encoding on our side: the bytes a user
-//! uploaded are the best bytes that exist, and Drive hands out either those exact bytes or a small
-//! HTML page (a virus-scan interstitial, a quota notice, a sign-in wall, or a "can't preview" page).
-//! Writing that HTML to `clip.mp4` and feeding it to FFmpeg is the classic way an automated pipeline
-//! ends up failing later, far away from the real cause, or transcoding a 360p preview because it settled
-//! for a preview URL.
+//! Google Drive is the common case and does not hand its original bytes
+//! to a plain GET of a share link. It answers `uc?export=download&id=...`
+//! with a redirect to `drive.usercontent.google.com`, sets cookies on
+//! one host that the next host expects, guards larger files with an HTML
+//! confirmation form whose `uuid` is fresh on every page load, and
+//! serves real problems - quota exceeded, private file, folder link -
+//! with HTTP 200 and `text/html`. So this module follows redirects
+//! itself with a cookie jar scoped by domain, path and `Secure`, submits
+//! Drive's real confirmation form (or reads its download link), and only
+//! ever writes non-HTML bodies to a `.part` file.
 //!
-//! So this module:
-//! * only ever asks for the original download endpoint (`uc?export=download`), never `preview` or a
-//!   transcoded thumbnail;
-//! * follows redirects itself, carrying cookies between Drive's hosts and stripping credentials when a
-//!   redirect crosses onto an unrelated host;
-//! * reads interstitial forms (`download-form` with its hidden `confirm` and `uuid` fields, or the newer
-//!   `drive.usercontent.google.com` action) and submits them rather than scraping guessed URLs;
-//! * never writes a response that looks like HTML/JSON error text into the `.part` file, and verifies the
-//!   finished file with the caller's decoder probe (header, first frame, tail) before declaring victory;
-//! * resumes interrupted transfers with `Range` + `If-Range` (strong ETag or `Last-Modified`), truncates
-//!   cleanly when a server ignores `Range` and answers `200`, validates `Content-Range` on `206`, and
-//!   restarts from byte 0 when a partial file turns out to be corrupt.
+//! Resumes are strict: partial bytes live in `<tag>.part` beside a small
+//! JSON sidecar, and a resume asks `Range: bytes=N-` with `If-Range` on a
+//! strong ETag or `Last-Modified`. A server answering `200` to that ask
+//! is writing the whole file, so the `.part` is truncated to zero before
+//! writing rather than appended to. `416` is checked against
+//! `Content-Range`: it is only a finished file when its total equals what
+//! is already on disk, and even then the file is verified locally before
+//! it is accepted.
+//!
+//! Nothing is reported as fetched until `verify` has opened it as a real
+//! video (the host passes the engine's probe and decoder). A verified
+//! download is staged as `<tag>.verified` with a receipt, so a caller
+//! that re-asks after a crash places the file without downloading twice.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// A minimal HTTP response the fetcher needs, abstracted so tests and hosts can supply their own client.
-pub struct HttpResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Box<dyn Read + Send>,
-}
+/// How a network GET is performed. Given a URL and the headers to send,
+/// returns a response whose `body` streams those exact bytes, or an
+/// [`HttpError`]. Redirects are **not** followed inside this closure:
+/// this module decides them itself so cookies and downgrade checks hold.
+pub type HttpGet<'a> = dyn Fn(&str, &[(String, String)]) -> Result<HttpResponse, HttpError> + 'a;
 
-impl std::fmt::Debug for HttpResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpResponse")
-            .field("status", &self.status)
-            .field("headers", &self.headers)
-            .finish_non_exhaustive()
-    }
+/// Checks that a completed download really is a playable video clip.
+pub type VerifyFn<'a> = dyn Fn(&Path) -> Result<(), VerifyError> + 'a;
+
+/// An HTTP response as this module reads it: status, headers and body.
+pub struct HttpResponse {
+    /// The numeric HTTP status.
+    pub status: u16,
+    /// The URL that produced this response (before any redirect it asks for).
+    pub url: String,
+    /// Response headers in wire order, with lowercased names. Repeated
+    /// headers (notably `Set-Cookie`) are each kept as their own entry.
+    pub headers: Vec<(String, String)>,
+    /// The response body.
+    pub body: Box<dyn Read + Send + Sync>,
 }
 
 impl HttpResponse {
-    /// Builds a response from parts (used by tests and custom transports).
-    pub fn new(status: u16, headers: Vec<(String, String)>, body: impl Read + Send + 'static) -> Self {
-        Self {
-            status,
-            headers: headers
-                .into_iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v))
-                .collect(),
-            body: Box::new(body),
-        }
-    }
-
-    /// Wraps a `ureq` response, taking ownership of its reader.
-    pub fn from_ureq(resp: ureq::Response) -> Self {
-        let status = resp.status();
+    /// Wraps a `ureq` response, keeping every `Set-Cookie` header separate.
+    ///
+    /// ureq's `into_reader` calls `read_exact(...).expect(...)` when a
+    /// small body ends before its announced `Content-Length`: calling it
+    /// here inside `catch_unwind` means a truncated page hands back a
+    /// reader that reports `UnexpectedEof` rather than panicking the
+    /// worker thread.
+    pub fn from_ureq(response: ureq::Response) -> Self {
+        let status = response.status();
+        let url = response.get_url().to_owned();
         let mut headers = Vec::new();
-        for name in resp.headers_names() {
-            if let Some(value) = resp.header(&name) {
+        for name in response.headers_names() {
+            for value in response.all(&name) {
                 headers.push((name.to_ascii_lowercase(), value.to_owned()));
             }
         }
+        let body =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || response.into_reader()))
+                .unwrap_or_else(|_| Box::new(BrokenBody) as Box<dyn Read + Send + Sync>);
         Self {
             status,
+            url,
             headers,
-            body: Box::new(resp.into_reader()),
+            body,
         }
     }
 
-    /// HTTP status code.
-    pub fn status(&self) -> u16 {
-        self.status
-    }
-
-    /// First value of a header, case-insensitively.
+    /// The first value of a header, matched case-insensitively.
     pub fn header(&self, name: &str) -> Option<&str> {
-        let lower = name.to_ascii_lowercase();
+        let wanted = name.to_ascii_lowercase();
         self.headers
             .iter()
-            .find(|(k, _)| *k == lower)
-            .map(|(_, v)| v.as_str())
+            .find(|(held, _)| *held == wanted)
+            .map(|(_, value)| value.as_str())
     }
 
-    /// All values for a header (e.g. multiple `Set-Cookie` lines).
+    /// Every value of a header, in order, for `Set-Cookie` or `WWW-Authenticate`.
     pub fn all(&self, name: &str) -> Vec<&str> {
-        let lower = name.to_ascii_lowercase();
+        let wanted = name.to_ascii_lowercase();
         self.headers
             .iter()
-            .filter(|(k, _)| *k == lower)
-            .map(|(_, v)| v.as_str())
+            .filter(|(held, _)| *held == wanted)
+            .map(|(_, value)| value.as_str())
             .collect()
-    }
-
-    /// Reads up to `limit` bytes from the body for inspection (sniffing, error messages).
-    pub fn peek(&mut self, limit: usize) -> Vec<u8> {
-        let mut buf = vec![0u8; limit];
-        let mut filled = 0;
-        while filled < limit {
-            match self.body.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(_) => break,
-            }
-        }
-        buf.truncate(filled);
-        buf
-    }
-
-    /// Consumes the response into its body reader.
-    pub fn into_body(self) -> Box<dyn Read + Send> {
-        self.body
     }
 }
 
-/// An HTTP transport error (DNS, TLS, timeout, proxy refusal, connection reset before headers).
-#[derive(Debug, Clone)]
+struct BrokenBody;
+
+impl Read for BrokenBody {
+    fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "response ended before its Content-Length was received",
+        ))
+    }
+}
+
+/// Why an HTTP GET never produced a response at all.
+#[derive(Clone, Debug)]
 pub struct HttpError {
-    /// Human-readable description.
+    /// What went wrong, in plain words.
     pub message: String,
-    /// Whether retrying the same request later could plausibly succeed.
+    /// Whether trying again could succeed (a timeout or reset can; a
+    /// certificate failure or a firewall block on this computer cannot).
     pub retryable: bool,
 }
 
-impl std::fmt::Display for HttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+/// Why a downloaded file failed the video check.
+#[derive(Clone, Debug)]
+pub struct VerifyError {
+    /// What the probe or decoder found wrong.
+    pub message: String,
+    /// True when the content itself is corrupt and fresh bytes might fix
+    /// it; false for a file that simply is not a video (an image, say),
+    /// which re-downloading would fetch unchanged.
+    pub redownloadable: bool,
+}
+
+impl VerifyError {
+    /// A corrupt container or stream that fresh bytes could cure.
+    pub fn corrupt(message: String) -> Self {
+        Self {
+            message,
+            redownloadable: true,
+        }
     }
-}
 
-impl std::error::Error for HttpError {}
-
-/// Performs one GET request, returning the response without following redirects (this module does that
-/// itself so cookies and cross-host credential stripping are handled consistently).
-pub trait HttpGet {
-    /// Sends GET with the given extra headers.
-    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<HttpResponse, HttpError>;
-}
-
-impl<F> HttpGet for F
-where
-    F: Fn(&str, &[(String, String)]) -> Result<HttpResponse, HttpError>,
-{
-    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<HttpResponse, HttpError> {
-        self(url, headers)
-    }
-}
-
-/// Why a downloaded payload failed content verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerifyError {
-    /// The bytes are truncated, corrupt, or otherwise not a decodable video (worth re-downloading).
-    Corrupt(String),
-    /// The URL did not point at a downloadable video file at all (HTML page, folder, quota page, sign-in).
-    /// Re-downloading the exact same URL will not fix it.
-    NotVideo(String),
-}
-
-impl std::fmt::Display for VerifyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Corrupt(m) | Self::NotVideo(m) => f.write_str(m),
+    /// Content that is not a video clip; re-downloading it changes nothing.
+    pub fn not_video(message: String) -> Self {
+        Self {
+            message,
+            redownloadable: false,
         }
     }
 }
 
-/// Caller-supplied deep check run on a fully downloaded candidate file.
-pub trait VerifyFile {
-    /// Returns `Ok(())` only if `path` is a complete, decodable video.
-    fn verify(&self, path: &Path) -> Result<(), VerifyError>;
-}
-
-impl<F> VerifyFile for F
-where
-    F: Fn(&Path) -> Result<(), VerifyError>,
-{
-    fn verify(&self, path: &Path) -> Result<(), VerifyError> {
-        self(path)
-    }
-}
-
-/// A fetch that could not produce a verified original file.
-#[derive(Debug)]
+/// How a fetch ended without a video.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FetchFailure {
-    /// The user cancelled the download; partial progress is kept on disk for resume.
+    /// The caller raised the cancel flag.
     Cancelled,
-    /// A transport-level failure after retries.
-    Http(HttpError),
-    /// The remote endpoint refused or cannot serve a video (HTTP 4xx, quota page, sign-in, folder...).
-    Refused(String),
-    /// The bytes kept failing verification even after a clean re-download.
-    Verify(VerifyError),
-    /// Local filesystem failure.
-    Io(io::Error),
+    /// The download or its verification failed, with the reason.
+    Failed(String),
 }
 
-impl std::fmt::Display for FetchFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("download cancelled"),
-            Self::Http(e) => write!(f, "network error: {e}"),
-            Self::Refused(m) => f.write_str(m),
-            Self::Verify(e) => write!(f, "downloaded file failed verification: {e}"),
-            Self::Io(e) => write!(f, "disk error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for FetchFailure {}
-
-impl From<io::Error> for FetchFailure {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-/// Result of a successful fetch.
-#[derive(Debug, Clone)]
+/// A verified download, staged beside (never yet named as) the library file.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetched {
-    /// Final path of the verified file inside `staging_dir` (named `<key>.verified`).
-    ///
-    /// Kept with a non-media extension on purpose: it lives in the caller's staging directory until the
-    /// caller moves it into its media library, so nothing scans a half-copied library entry.
-    pub path: PathBuf,
-    /// Suggested filename (sanitised, with a real video extension when known).
-    pub file_name: String,
-    /// Total size in bytes.
+    /// The verified file, whole and closed, inside the staging folder.
+    pub staged: PathBuf,
+    /// The original filename the server named, when it named one.
+    pub remote_filename: Option<String>,
+    /// The URL the file bytes came from.
+    pub final_url: String,
+    /// Exact size in bytes.
     pub bytes: u64,
 }
 
-/// Validates and normalises a user-supplied URL before any network traffic happens.
-///
-/// Only `https` (and `http` for local/private hosts) are accepted. Google Drive *folder* links are
-/// rejected up front with a clear message instead of silently downloading an HTML folder listing.
-pub fn validate_source_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("paste a video link first".into());
+const MAX_ATTEMPTS: u32 = 5;
+const MAX_REDIRECTS: usize = 10;
+const MAX_PAGE_HOPS: usize = 4;
+const MAX_STEPS_PER_ATTEMPT: usize = 24;
+const MAX_HTML_BYTES: u64 = 2 * 1024 * 1024;
+const PEEK_BYTES: usize = 16 * 1024;
+const BUFFER_BYTES: usize = 128 * 1024;
+const REPORT_EVERY: u64 = 2 * 1024 * 1024;
+
+const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+                         AppleWebKit/537.36 (KHTML, like Gecko) \
+                         Chrome/131.0.0.0 Safari/537.36";
+
+const SIGN_IN_MESSAGE: &str = "Google Drive asked for a Google sign-in: this file is private or \
+                               restricted to certain accounts. Set sharing to 'Anyone with the link' \
+                               (Viewer) and add the link again.";
+
+/// Validates a source link before it joins a channel's pool: must be an
+/// `http` or `https` link to a single file, never a Google Drive folder
+/// or a native Google Docs/Sheets/Slides document.
+pub fn validate_source_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!("{trimmed:?} is not an http or https link"));
     }
-    if trimmed.chars().any(char::is_whitespace) || trimmed.chars().any(char::is_control) {
-        return Err("that link contains spaces or control characters — paste the full URL on its own".into());
+    let info = url_info(trimmed)?;
+    let path = info.path.to_ascii_lowercase();
+    if path.contains("/folders/") || path.ends_with("/folders") {
+        return Err(
+            "a Google Drive folder link holds many files, not one clip: open the video file itself and paste its share link"
+                .to_owned(),
+        );
     }
-    let parsed = Url::parse(trimmed).map_err(|e| format!("that doesn't look like a valid URL ({e})"))?;
-    let scheme = parsed.scheme();
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    match scheme {
-        "https" => {}
-        "http" => {
-            let local = host == "localhost"
-                || host == "127.0.0.1"
-                || host == "[::1]"
-                || host == "::1"
-                || host.starts_with("192.168.")
-                || host.starts_with("10.")
-                || host.ends_with(".local")
-                || is_private_172(&host);
-            if !local {
-                return Err("use an https:// link (plain http is only allowed for local addresses)".into());
-            }
-        }
-        _ => return Err("only http(s) links can be fetched".into()),
-    }
-    if host.is_empty() {
-        return Err("the link has no host name".into());
-    }
-    if is_drive_host(&host) {
-        let path = parsed.path();
-        if path.contains("/drive/folders/") || path == "/drive/my-drive" || path.starts_with("/drive/u/") {
-            return Err(
-                "that's a Google Drive folder link — open one video inside it and share that file's link instead"
-                    .into(),
-            );
-        }
-        if extract_drive_id(trimmed).is_none() {
-            return Err(
-                "couldn't find a Google Drive file ID in that link — use \"Share → Copy link\" on the video file"
-                    .into(),
-            );
-        }
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn is_private_172(host: &str) -> bool {
-    host.strip_prefix("172.")
-        .and_then(|rest| rest.split('.').next())
-        .and_then(|octet| octet.parse::<u8>().ok())
-        .is_some_and(|second| (16..=31).contains(&second))
-}
-
-fn is_drive_host(host: &str) -> bool {
-    host == "drive.google.com"
-        || host == "docs.google.com"
-        || host.ends_with(".googleusercontent.com")
-        || host == "drive.usercontent.google.com"
-}
-
-/// A stable per-URL key so two sources never share partial downloads.
-pub fn staging_key(id: u64, url: &str) -> String {
-    format!("{id:x}-{:016x}", fnv1a(url.as_bytes()))
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-/// Removes partial downloads and verification receipts for `key`.
-pub fn discard_staging(staging_dir: &Path, key: &str) {
-    for suffix in ["part", "json", "verified", "verified.json"] {
-        let _ = fs::remove_file(stage_paths(staging_dir, key).path(suffix));
-    }
-}
-
-/// Extracts a lower-case extension (no dot) from a filename or URL path, if it looks like one.
-pub fn extension_of(name: &str) -> Option<String> {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let stem = base.split('?').next().unwrap_or(base);
-    let (_, ext) = stem.rsplit_once('.')?;
-    if ext.is_empty() || ext.len() > 5 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some(ext.to_ascii_lowercase())
-}
-
-const VIDEO_EXTS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "webm", "avi", "mts", "m2ts", "ts", "3gp", "3g2", "flv", "wmv", "mpg",
-    "mpeg", "ogv", "vob", "mxf",
-];
-
-fn is_video_ext(ext: &str) -> bool {
-    VIDEO_EXTS.contains(&ext)
-}
-
-/// Returns the bare filename part of a URL path, percent-decoded.
-pub fn file_name(url: &str) -> Option<String> {
-    let parsed = Url::parse(url).ok()?;
-    let last = parsed.path_segments()?.filter(|s| !s.is_empty()).next_back()?;
-    let decoded = percent_decode(last.as_bytes());
-    let clean = sanitise_filename(&decoded);
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
-}
-
-/// Computes the final library filename for a fetched URL given the server's filename and title.
-pub fn target_file_name(url: &str, server_name: Option<&str>, remote_title: Option<&str>) -> String {
-    let url_name = file_name(url);
-    let url_ext = url_name
-        .as_deref()
-        .and_then(extension_of)
-        .filter(|e| is_video_ext(e));
-
-    let mut candidate = server_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(sanitise_filename)
-        .filter(|s| !s.is_empty());
-
-    if candidate.is_none() {
-        if let Some(title) = remote_title.map(str::trim).filter(|t| !t.is_empty()) {
-            let clean = sanitise_filename(title);
-            if !clean.is_empty() {
-                let name = match extension_of(&clean) {
-                    Some(ext) if is_video_ext(&ext) => clean,
-                    _ => format!("{clean}.{}", url_ext.as_deref().unwrap_or("mp4")),
-                };
-                candidate = Some(name);
+    if info.host == "docs.google.com" {
+        for kind in [
+            "/document/",
+            "/spreadsheets/",
+            "/presentation/",
+            "/forms/",
+            "/drawings/",
+        ] {
+            if path.contains(kind) {
+                return Err(
+                    "a Google Docs/Sheets/Slides document is not a video file: export it to MP4 and share the MP4 file"
+                        .to_owned(),
+                );
             }
         }
     }
-
-    let mut name = candidate.or_else(|| url_name.clone()).unwrap_or_else(|| "clip.mp4".into());
-    let has_video_ext = extension_of(&name).is_some_and(|e| is_video_ext(&e));
-    if !has_video_ext {
-        let ext = url_ext.as_deref().unwrap_or("mp4");
-        name = format!("{}.{ext}", strip_known_nonvideo_ext(&name));
+    if is_drive_host(&info.host) {
+        drive_target(trimmed)?;
     }
-    name
+    Ok(())
 }
 
-fn strip_known_nonvideo_ext(name: &str) -> &str {
-    match extension_of(name).as_deref() {
-        Some("html" | "htm" | "php" | "aspx" | "jsp" | "download") => {
-            name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
-        }
-        _ => name,
-    }
-}
-
-/// Whether a pool entry's current name is just an automatic placeholder derived from its URL or id,
-/// so fetching can safely replace it with the real filename Drive reports.
-pub fn is_auto_name(current: &str, url: &str, id: u64) -> bool {
-    let cur = current.trim();
-    if cur.is_empty() || cur == format!("Source {id}") || cur == format!("source-{id}") {
-        return true;
-    }
-    if let Some(un) = file_name(url) {
-        if cur == un {
-            return true;
-        }
-        // `video.mp4` derived from `https://.../video.mp4?...` when the extension was added later
-        if extension_of(cur).is_some() && extension_of(&un) == extension_of(cur) {
-            let cur_stem = cur.rsplit_once('.').map(|(s, _)| s).unwrap_or(cur);
-            let un_stem = un.rsplit_once('.').map(|(s, _)| s).unwrap_or(&un);
-            if cur_stem == un_stem {
-                return true;
-            }
-        }
-    }
-    derived_name(url, id) == cur
-}
-
-/// The historical automatic placeholder name for a source.
-pub fn derived_name(url: &str, id: u64) -> String {
-    file_name(url).unwrap_or_else(|| format!("drive-{id}"))
-}
-
-/// A human title extracted from a Drive interstitial page (`<title>name.mp4 - Google Drive</title>`),
-/// used only to name the pool entry — never trusted as a download URL.
-pub fn remote_title(page: &[u8]) -> Option<String> {
-    extract_page_title(page).and_then(|t| {
-        let lower = t.to_ascii_lowercase();
-        for suffix in [" - google drive", " - google docs", " - google drive\n"] {
-            if lower.ends_with(suffix) {
-                let cut = t.len() - suffix.len();
-                let clean = t[..cut].trim();
-                if !clean.is_empty() {
-                    return Some(clean.to_owned());
-                }
-            }
-        }
-        if t.trim().is_empty() {
-            None
-        } else {
-            Some(t.trim().to_owned())
-        }
-    })
-}
-
-fn sanitise_filename(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
-    let mut out = String::with_capacity(base.len());
-    for ch in base.chars() {
-        let bad = ch.is_control()
-            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-            || (ch as u32) < 32;
-        if bad {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    let trimmed = out.trim().trim_end_matches(['.', ' ']).trim();
-    let trimmed = if trimmed.starts_with("..") {
-        trimmed.trim_start_matches('.')
-    } else {
-        trimmed
-    };
-    if trimmed.eq_ignore_ascii_case("con")
-        || trimmed.eq_ignore_ascii_case("nul")
-        || trimmed.eq_ignore_ascii_case("prn")
-    {
-        return format!("clip-{trimmed}");
-    }
-    let mut s = trimmed.to_owned();
-    if s.len() > 180 {
-        let ext = extension_of(&s);
-        let mut cut = 160;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s = match ext {
-            Some(e) => format!("{}.{e}", &s[..cut]),
-            None => s[..cut].to_owned(),
-        };
-    }
-    s
-}
-
-// ---------------------------------------------------------------------------------------------
-// Minimal URL + cookie handling (no extra crate dependencies)
-// ---------------------------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct Url {
+/// Internal URL facts read through `ureq`'s URL parser (no `url` crate
+/// dependency of our own).
+struct UrlInfo {
     scheme: String,
     host: String,
     port: Option<u16>,
     path: String,
-    query: Option<String>,
-    fragment: Option<String>,
+    query_pairs: Vec<(String, String)>,
 }
 
-impl Url {
-    fn parse(raw: &str) -> Result<Self, String> {
-        let (scheme, rest) = raw
-            .split_once("://")
-            .ok_or_else(|| "missing scheme (expected https://...)".to_owned())?;
-        let scheme = scheme.to_ascii_lowercase();
-        if !scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-') {
-            return Err("invalid URL scheme".into());
-        }
-        let after_scheme = rest;
-        let authority_end = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        let mut authority = &after_scheme[..authority_end];
-        if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
-            let _ = userinfo;
-            authority = hostport;
-        }
-        if authority.is_empty() {
-            return Err("empty host".into());
-        }
-        let (host, port) = if authority.starts_with('[') {
-            let close = authority.find(']').ok_or("unclosed IPv6 bracket")?;
-            let h = authority[..=close].to_owned();
-            let rest = &authority[close + 1..];
-            let p = if let Some(ps) = rest.strip_prefix(':') {
-                Some(ps.parse::<u16>().map_err(|_| "invalid port")?)
-            } else if rest.is_empty() {
-                None
-            } else {
-                return Err("unexpected characters after host".into());
-            };
-            (h, p)
-        } else if let Some((h, ps)) = authority.rsplit_once(':') {
-            if ps.chars().all(|c| c.is_ascii_digit()) && !ps.is_empty() {
-                (h.to_ascii_lowercase(), Some(ps.parse::<u16>().map_err(|_| "invalid port")?))
-            } else {
-                return Err("invalid port in URL".into());
-            }
-        } else {
-            (authority.to_ascii_lowercase(), None)
-        };
-        if host.is_empty() {
-            return Err("empty host".into());
-        }
-        let tail = &after_scheme[authority_end..];
-        let (before_frag, fragment) = match tail.split_once('#') {
-            Some((a, b)) => (a, Some(b.to_owned())),
-            None => (tail, None),
-        };
-        let (path, query) = match before_frag.split_once('?') {
-            Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
-            None => (before_frag.to_owned(), None),
-        };
-        Ok(Self {
-            scheme,
-            host,
-            port,
-            path: if path.is_empty() { "/".into() } else { path },
-            query,
-            fragment,
-        })
+fn url_info(url: &str) -> Result<UrlInfo, String> {
+    let parsed = ureq::get(url)
+        .request_url()
+        .map_err(|error| format!("not a valid URL ({url}): {error}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("{url} is not an http or https URL"));
     }
+    let host = parsed.host().to_ascii_lowercase();
+    Ok(UrlInfo {
+        scheme,
+        host,
+        port: parsed.port(),
+        path: parsed.path().to_owned(),
+        query_pairs: parsed
+            .query_pairs()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+    })
+}
 
-    fn host_str(&self) -> &str {
-        &self.host
-    }
+/// Resolves `target` (absolute or relative) against `base`.
+fn join_url(base: &str, target: &str) -> Result<String, String> {
+    let parsed = ureq::get(base)
+        .request_url()
+        .map_err(|error| format!("cannot resolve redirect from {base}: {error}"))?;
+    let joined = parsed
+        .as_url()
+        .join(target)
+        .map_err(|error| format!("invalid link {target:?} on {base}: {error}"))?;
+    Ok(joined.to_string())
+}
 
-    fn scheme(&self) -> &str {
-        &self.scheme
-    }
-
-    fn path(&self) -> &str {
-        &self.path
-    }
-
-    fn path_segments(&self) -> Option<std::str::Split<'_, char>> {
-        Some(self.path.split('/'))
-    }
-
-    fn default_port(&self) -> u16 {
-        self.port
-            .unwrap_or(if self.scheme == "http" { 80 } else { 443 })
-    }
-
-    fn authority(&self) -> String {
-        match (self.scheme.as_str(), self.port) {
-            ("http", Some(80)) | ("https", Some(443)) | (_, None) => self.host.clone(),
-            _ => format!("{}:{}", self.host, self.port.unwrap_or(self.default_port())),
-        }
-    }
-
-    fn to_string_without_fragment(&self) -> String {
-        let mut s = format!("{}://{}{}", self.scheme, self.authority(), self.path);
-        if let Some(q) = &self.query {
-            if !q.is_empty() {
-                s.push('?');
-                s.push_str(q);
-            }
-        }
-        s
-    }
-
-    fn join(&self, location: &str) -> Result<Url, String> {
-        let loc = location.trim();
-        if loc.starts_with("https://") || loc.starts_with("http://") {
-            return Url::parse(loc);
-        }
-        if loc.starts_with("//") {
-            return Url::parse(&format!("{}:{loc}", self.scheme));
-        }
-        if loc.starts_with('?') {
-            let mut u = self.clone();
-            let q = &loc[1..];
-            let (q, frag) = match q.split_once('#') {
-                Some((a, b)) => (a.to_owned(), Some(b.to_owned())),
-                None => (q.to_owned(), None),
-            };
-            u.query = Some(q);
-            u.fragment = frag;
-            return Ok(u);
-        }
-        let (path_q, fragment) = match loc.split_once('#') {
-            Some((a, b)) => (a, Some(b.to_owned())),
-            None => (loc, None),
-        };
-        let (path_part, query) = match path_q.split_once('?') {
-            Some((p, q)) => (p, Some(q.to_owned())),
-            None => (path_q, None),
-        };
-        let path = if path_part.starts_with('/') {
-            normalise_path(path_part)
-        } else if path_part.is_empty() {
-            self.path.clone()
-        } else {
-            let base_dir = self.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            normalise_path(&format!("{base_dir}/{path_part}"))
-        };
-        Ok(Url {
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            path,
-            query,
-            fragment,
-        })
+fn origin_of(url: &str) -> String {
+    let Ok(info) = url_info(url) else {
+        return url.to_owned();
+    };
+    let default_port = (info.scheme == "https" && info.port == Some(443))
+        || (info.scheme == "http" && info.port == Some(80));
+    match info.port.filter(|_| !default_port) {
+        Some(port) => format!("{}://{}:{port}", info.scheme, info.host),
+        None => format!("{}://{}", info.scheme, info.host),
     }
 }
 
-fn normalise_path(p: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in p.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
+fn encode_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
         }
-    }
-    let mut out = format!("/{}", parts.join("/"));
-    if p.ends_with('/') && !out.ends_with('/') {
-        out.push('/');
     }
     out
 }
 
-fn percent_decode(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = hex_val(bytes[i + 1]);
-            let lo = hex_val(bytes[i + 2]);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] != b'+' {
-            out.push(bytes[i]);
-        } else {
-            out.push(b' ');
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn percent_decode_path(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
 
-fn percent_encode_query(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    out
+    hash
 }
 
-#[derive(Debug, Clone)]
+fn is_drive_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "drive.google.com"
+        || host.ends_with(".drive.google.com")
+        || host == "drive.usercontent.google.com"
+}
+
+fn is_signin_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "accounts.google.com" || host.ends_with(".accounts.google.com")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DriveTarget {
+    id: String,
+    resource_key: Option<String>,
+}
+
+impl DriveTarget {
+    fn canonical_url(&self) -> String {
+        let mut url = format!(
+            "https://drive.google.com/uc?export=download&id={}",
+            encode_component(&self.id)
+        );
+        if let Some(key) = &self.resource_key {
+            url.push_str("&resourcekey=");
+            url.push_str(&encode_component(key));
+        }
+        url
+    }
+}
+
+fn valid_drive_id(id: &str) -> bool {
+    id.chars().count() >= 3
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn drive_target(url: &str) -> Result<Option<DriveTarget>, String> {
+    let info = url_info(url)?;
+    if !is_drive_host(&info.host) {
+        return Ok(None);
+    }
+    if info.path.to_ascii_lowercase().contains("/folders/") {
+        return Err(
+            "that is a Google Drive folder link, not a single video file: open the video itself and copy its share link"
+                .to_owned(),
+        );
+    }
+    let segments: Vec<&str> = info.path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut id: Option<String> = None;
+    for (index, seg) in segments.iter().enumerate() {
+        if *seg == "d"
+            && index > 0
+            && segments[index - 1] == "file"
+            && let Some(next) = segments.get(index + 1)
+        {
+            id = Some((*next).to_owned());
+            break;
+        }
+    }
+    if id.is_none()
+        && let Some((_, value)) = info.query_pairs.iter().find(|(k, _)| k == "id")
+        && !value.is_empty()
+    {
+        id = Some(value.clone());
+    }
+    let Some(id) = id.filter(|value| valid_drive_id(value)) else {
+        return Err(
+            "could not read a file id from that Google Drive link - open the video file in Drive and use 'Share' -> 'Copy link'"
+                .to_owned(),
+        );
+    };
+    let resource_key = info
+        .query_pairs
+        .iter()
+        .find(|(k, _)| k == "resourcekey")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty());
+    Ok(Some(DriveTarget { id, resource_key }))
+}
+
+#[derive(Clone, Debug)]
 struct Cookie {
     name: String,
     value: String,
     domain: String,
-    host_only: bool,
     path: String,
     secure: bool,
+    host_only: bool,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 struct CookieJar {
     cookies: Vec<Cookie>,
 }
 
 impl CookieJar {
-    fn store(&mut self, url: &Url, set_cookie: &str) {
+    fn store(&mut self, set_cookie: &str, from_url: &str) {
+        let Ok(from) = url_info(from_url) else {
+            return;
+        };
         let mut parts = set_cookie.split(';');
-        let Some(first) = parts.next() else { return };
-        let Some((name, value)) = first.split_once('=') else { return };
-        let name = name.trim();
-        if name.is_empty() {
+        let Some(first) = parts.next() else {
+            return;
+        };
+        let Some((name, value)) = first.split_once('=') else {
+            return;
+        };
+        let name = name.trim().to_owned();
+        if name.is_empty() || name.chars().any(|c| c.is_control() || c == ';') {
             return;
         }
-        let mut cookie = Cookie {
-            name: name.to_owned(),
-            value: value.trim().to_owned(),
-            domain: url.host.trim_start_matches('[').to_ascii_lowercase(),
-            host_only: true,
-            path: default_cookie_path(&url.path),
-            secure: false,
-        };
-        let mut expired = false;
+        let mut domain = from.host.clone();
+        let mut host_only = true;
+        let mut path = default_cookie_path(&from.path);
+        let mut secure = false;
+        let mut remove = false;
         for attr in parts {
             let attr = attr.trim();
-            let (k, v) = attr.split_once('=').unwrap_or((attr, ""));
-            match k.to_ascii_lowercase().as_str() {
-                "domain" => {
-                    let d = v.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if !d.is_empty() && domain_matches(&url.host, &d) {
-                        cookie.domain = d;
-                        cookie.host_only = false;
+            let (key, val) = match attr.split_once('=') {
+                Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().trim_matches('"')),
+                None => (attr.to_ascii_lowercase(), ""),
+            };
+            match key.as_str() {
+                "domain" if !val.is_empty() => {
+                    let want = val.trim_start_matches('.').to_ascii_lowercase();
+                    let host_match = from.host == want || from.host.ends_with(&format!(".{want}"));
+                    if host_match && !want.is_empty() {
+                        domain = want;
+                        host_only = false;
+                    } else {
+                        // Never accept a cookie for a domain the answering
+                        // host does not belong to.
+                        return;
                     }
                 }
-                "path" => {
-                    if v.starts_with('/') {
-                        cookie.path = v.to_owned();
-                    }
-                }
-                "secure" => cookie.secure = true,
+                "path" if val.starts_with('/') => path = val.to_owned(),
+                "secure" => secure = true,
                 "max-age" => {
-                    if v.trim().parse::<i64>().is_ok_and(|s| s <= 0) {
-                        expired = true;
-                    }
-                }
-                "expires" => {
-                    let lv = v.to_ascii_lowercase();
-                    if lv.contains("1970") || lv.contains("1969") {
-                        expired = true;
+                    if let Ok(seconds) = val.parse::<i64>()
+                        && seconds <= 0
+                    {
+                        remove = true;
                     }
                 }
                 _ => {}
             }
         }
-        self.cookies.retain(|c| {
-            !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
-        });
-        if !expired && !cookie.value.is_empty() {
-            self.cookies.push(cookie);
+        self.cookies
+            .retain(|c| !(c.name == name && c.domain == domain && c.path == path));
+        if !remove {
+            self.cookies.push(Cookie {
+                name,
+                value: value.to_owned(),
+                domain,
+                path,
+                secure,
+                host_only,
+            });
         }
     }
 
-    fn header_for(&self, url: &Url) -> Option<String> {
+    fn header_for(&self, url: &str) -> Option<String> {
+        let info = url_info(url).ok()?;
         let mut matching: Vec<&Cookie> = self
             .cookies
             .iter()
-            .filter(|c| {
-                if c.secure && url.scheme != "https" {
+            .filter(|cookie| {
+                if cookie.secure && info.scheme != "https" {
                     return false;
                 }
-                let host_ok = if c.host_only {
-                    url.host.eq_ignore_ascii_case(&c.domain)
+                let domain_ok = if cookie.host_only {
+                    info.host == cookie.domain
                 } else {
-                    domain_matches(&url.host, &c.domain)
+                    info.host == cookie.domain
+                        || info.host.ends_with(&format!(".{}", cookie.domain))
                 };
-                host_ok && path_matches(&url.path, &c.path)
+                if !domain_ok {
+                    return false;
+                }
+                if !info.path.starts_with(&cookie.path) {
+                    return false;
+                }
+                cookie.path.ends_with('/')
+                    || info.path.len() == cookie.path.len()
+                    || info.path.as_bytes().get(cookie.path.len()) == Some(&b'/')
             })
             .collect();
+        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
         if matching.is_empty() {
             return None;
         }
-        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
         Some(
             matching
-                .iter()
+                .into_iter()
                 .map(|c| format!("{}={}", c.name, c.value))
                 .collect::<Vec<_>>()
                 .join("; "),
@@ -839,759 +525,1146 @@ impl CookieJar {
     }
 }
 
-fn domain_matches(host: &str, domain: &str) -> bool {
-    let host = host.trim_start_matches('[').to_ascii_lowercase();
-    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
-    if domain.is_empty() {
-        return false;
-    }
-    if host == domain {
-        return true;
-    }
-    // Never let a cookie for a public suffix like "com" or a plain IP suffix attach broadly.
-    if !domain.contains('.') {
-        return false;
-    }
-    host.ends_with(&format!(".{domain}"))
-}
-
 fn default_cookie_path(path: &str) -> String {
-    if !path.starts_with('/') || path == "/" {
-        return "/".into();
+    if !path.starts_with('/') {
+        return "/".to_owned();
     }
     match path.rfind('/') {
-        Some(0) | None => "/".into(),
-        Some(idx) => path[..idx].to_owned(),
+        Some(0) | None => "/".to_owned(),
+        Some(slash) => path[..slash].to_owned(),
     }
 }
 
-fn path_matches(req_path: &str, cookie_path: &str) -> bool {
-    if req_path == cookie_path {
-        return true;
-    }
-    if let Some(rest) = req_path.strip_prefix(cookie_path) {
-        return cookie_path.ends_with('/') || rest.starts_with('/');
-    }
-    false
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct PartialMeta {
+    url: String,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+    #[serde(default)]
+    remote_filename: Option<String>,
 }
 
-// ---------------------------------------------------------------------------------------------
-// Google Drive URL canonicalisation
-// ---------------------------------------------------------------------------------------------
-
-/// Extracts the file ID from any of Drive's share/file/open/uc URL shapes.
-pub(crate) fn extract_drive_id(raw: &str) -> Option<String> {
-    let u = Url::parse(raw.trim()).ok()?;
-    let host = u.host.as_str();
-    if !(is_drive_host(host) || host == "drive.usercontent.google.com") {
-        return None;
-    }
-    let segments: Vec<&str> = u.path.split('/').filter(|s| !s.is_empty()).collect();
-    for window in segments.windows(2) {
-        if matches!(window[0], "d" | "folders") && valid_drive_id(window[1]) {
-            return Some(window[1].to_owned());
-        }
-    }
-    if let Some(q) = &u.query {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "id" {
-                    let id = percent_decode(v.as_bytes());
-                    if valid_drive_id(&id) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-    }
-    None
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct VerifiedMark {
+    url: String,
+    bytes: u64,
+    remote_filename: Option<String>,
+    final_url: String,
 }
 
-fn valid_drive_id(s: &str) -> bool {
-    s.len() >= 10
-        && s.len() <= 128
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-/// Builds the canonical original-quality download URL for a Drive file, preserving `resourcekey` when
-/// present (required by Drive for files shared with link-resource-key security).
-pub(crate) fn drive_download_url(raw: &str, confirm: Option<&str>, uuid: Option<&str>) -> String {
-    if let Some(id) = extract_drive_id(raw) {
-        let resource_key = Url::parse(raw.trim()).ok().and_then(|u| {
-            u.query.and_then(|q| {
-                q.split('&').find_map(|pair| {
-                    let (k, v) = pair.split_once('=')?;
-                    if k == "resourcekey" {
-                        Some(percent_decode(v.as_bytes()))
-                    } else {
-                        None
-                    }
-                })
-            })
-        });
-        let mut url = format!("https://drive.google.com/uc?export=download&id={id}");
-        if let Some(rk) = resource_key.filter(|s| !s.is_empty()) {
-            url.push_str(&format!("&resourcekey={}", percent_encode_query(&rk)));
-        }
-        if let Some(c) = confirm.filter(|s| !s.is_empty()) {
-            url.push_str(&format!("&confirm={}", percent_encode_query(c)));
-        }
-        if let Some(uu) = uuid.filter(|s| !s.is_empty()) {
-            url.push_str(&format!("&uuid={}", percent_encode_query(uu)));
-        }
-        return url;
-    }
-    raw.trim().to_owned()
-}
-
-/// Rewrites legacy `https://drive.google.com/uc?id=...` (without export=download) and
-/// `open?id=...` links into canonical `uc?export=download&id=...` so Drive never serves the viewer.
-fn canonical_initial_url(raw: &str) -> String {
-    if is_drive_host(&Url::parse(raw.trim()).map(|u| u.host).unwrap_or_default()) {
-        if let Some(id) = extract_drive_id(raw) {
-            let u = Url::parse(raw.trim()).ok();
-            let mut has_export_download = false;
-            if let Some(u) = &u {
-                if let Some(q) = &u.query {
-                    has_export_download = q.split('&').any(|p| p == "export=download");
-                }
-            }
-            if !has_export_download {
-                return drive_download_url(raw, None, None);
-            }
-        }
-    }
-    raw.trim().to_owned()
-}
-
-// ---------------------------------------------------------------------------------------------
-// HTML / interstitial parsing
-// ---------------------------------------------------------------------------------------------
-
-fn looks_like_html(headers: &HttpResponse, head: &[u8]) -> bool {
-    if let Some(ct) = headers.header("content-type") {
-        let ct = ct.to_ascii_lowercase();
-        if ct.contains("text/html") || ct.contains("application/xhtml") {
-            return true;
-        }
-    }
-    let text = String::from_utf8_lossy(&head[..head.len().min(2048)]).to_ascii_lowercase();
-    let t = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    t.starts_with("<!doctype html") || t.starts_with("<html") || t.starts_with("<head")
-}
-
-fn looks_like_json_error(headers: &HttpResponse, head: &[u8]) -> bool {
-    if let Some(ct) = headers.header("content-type") {
-        let ct = ct.to_ascii_lowercase();
-        if ct.contains("application/json") || ct.contains("application/xml") {
-            return true;
-        }
-    }
-    let _ = head;
-    false
-}
-
-fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let target = attr.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let tb = target.as_bytes();
-    let mut i = 0;
-    while i + tb.len() <= bytes.len() {
-        if &bytes[i..i + tb.len()] == tb {
-            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let mut j = i + tb.len();
-            while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
-                j += 1;
-            }
-            if before_ok && j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j >= bytes.len() {
-                    return None;
-                }
-                let quote = bytes[j];
-                if quote == b'"' || quote == b'\'' {
-                    j += 1;
-                    let start = j;
-                    while j < bytes.len() && bytes[j] != quote {
-                        j += 1;
-                    }
-                    let raw = &tag[start..j.min(tag.len())];
-                    return Some(unescape_html(raw));
-                } else {
-                    let start = j;
-                    while j < bytes.len()
-                        && !(bytes[j] as char).is_ascii_whitespace()
-                        && bytes[j] != b'>'
-                    {
-                        j += 1;
-                    }
-                    return Some(unescape_html(&tag[start..j]));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn unescape_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '&' {
-            if let Some(semi) = chars[i..].iter().position(|c| *c == ';').filter(|p| *p <= 12) {
-                let ent: String = chars[i + 1..i + semi].iter().collect();
-                let decoded = match ent.as_str() {
-                    "amp" => Some('&'),
-                    "quot" => Some('"'),
-                    "#39" | "apos" => Some('\''),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "nbsp" => Some(' '),
-                    _ => {
-                        if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
-                            u32::from_str_radix(hex, 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                        } else if let Some(dec) = ent.strip_prefix('#') {
-                            dec.parse::<u32>().ok().and_then(char::from_u32)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if let Some(c) = decoded {
-                    out.push(c);
-                    i += semi + 1;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-fn extract_page_title(page: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(page);
-    let lower = text.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let open_end = lower[start..].find('>')? + start + 1;
-    let close = lower[open_end..].find("</title>")? + open_end;
-    Some(unescape_html(text[open_end..close].trim()))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PageKind {
-    /// Interstitial with a form we should submit (contains action URL + hidden fields).
-    DownloadForm {
-        action: String,
-        fields: Vec<(String, String)>,
-        title: Option<String>,
-    },
-    /// Legacy confirm link (`/uc?export=download&confirm=...&id=...`).
-    ConfirmLink { url: String, title: Option<String> },
-    /// JSON-ish embedded download URL (newer Drive web pages).
-    EmbeddedUrl { url: String, title: Option<String> },
-    /// Google Drive folder listing page (no single file).
-    FolderListing,
-    /// Quota exceeded / abuse / too many users page — re-downloading immediately will NOT help.
-    QuotaOrAbuse(String),
-    /// Sign-in required / permission denied page.
-    Permission(String),
-    /// Generic HTML with no video download information.
-    UnknownHtml(String),
-}
-
-fn classify_html_page(page: &[u8], base_url: &Url) -> PageKind {
-    let text = String::from_utf8_lossy(page).into_owned();
-    let lower = text.to_ascii_lowercase();
-    let title = extract_page_title(page);
-
-    // Folder listing
-    if base_url.path().contains("/drive/folders/")
-        || lower.contains("/drive/folders/") && lower.contains("aria-label=\"folder")
-    {
-        return PageKind::FolderListing;
-    }
-
-    // Quota / abuse / virus scan warnings that explicitly state download quota
-    let quota_markers = [
-        "too many users have viewed or downloaded",
-        "download quota exceeded",
-        "quota has been exceeded",
-        "sorry, you can't view or download this file at this time",
-        "this file has been identified as malware",
-        "this file has been flagged",
-        "violation of google drive's terms of service",
-    ];
-    for marker in quota_markers {
-        if lower.contains(marker) {
-            return PageKind::QuotaOrAbuse(clean_page_message(&text, title.as_deref()));
-        }
-    }
-
-    let permission_markers = [
-        "you need access",
-        "request access",
-        "you don't have permission",
-        "you do not have permission",
-        "sign in to continue",
-        "accounts.google.com/signin",
-        "accounts.google.com/o/oauth2",
-        "this file is private",
-    ];
-    if title
-        .as_deref()
-        .is_some_and(|t| t.to_ascii_lowercase().contains("sign in"))
-        || permission_markers.iter().any(|m| lower.contains(m))
-    {
-        return PageKind::Permission(clean_page_message(&text, title.as_deref()));
-    }
-
-    // New-style <form id="download-form" action="https://drive.usercontent.google.com/download" ...>
-    for tag in find_tags(&text, "form") {
-        let id = extract_attr(&tag, "id").unwrap_or_default();
-        let action = extract_attr(&tag, "action");
-        if id == "download-form" || action.as_deref().is_some_and(|a| a.contains("/download")) {
-            if let Some(action) = action {
-                // Isolate just this form's inner HTML so hidden inputs from another form aren't mixed in.
-                let inner = form_inner(&text, &tag);
-                let mut fields: Vec<(String, String)> = Vec::new();
-                for input in find_tags(inner, "input") {
-                    let itype = extract_attr(&input, "type").unwrap_or_default().to_ascii_lowercase();
-                    if itype == "submit" || itype == "button" {
-                        continue;
-                    }
-                    if let Some(name) = extract_attr(&input, "name") {
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let value = extract_attr(&input, "value").unwrap_or_default();
-                        if let Some(slot) = fields.iter_mut().find(|(k, _)| *k == name) {
-                            slot.1 = value;
-                        } else {
-                            fields.push((name, value));
-                        }
-                    }
-                }
-                // The action URL itself often carries ?id=...&export=download — merge those in first so
-                // explicit hidden inputs take precedence.
-                if let Ok(action_url) = base_url.join(&action) {
-                    let mut merged: Vec<(String, String)> = Vec::new();
-                    if let Some(q) = &action_url.query {
-                        for pair in q.split('&') {
-                            if let Some((k, v)) = pair.split_once('=') {
-                                let key = percent_decode(k.as_bytes());
-                                if !key.is_empty() {
-                                    merged.push((key, percent_decode_path(v.as_bytes())));
-                                }
-                            }
-                        }
-                    }
-                    for (k, v) in fields {
-                        if let Some(slot) = merged.iter_mut().find(|(mk, _)| *mk == k) {
-                            slot.1 = v;
-                        } else {
-                            merged.push((k, v));
-                        }
-                    }
-                    fields = merged;
-                }
-                return PageKind::DownloadForm {
-                    action,
-                    fields,
-                    title,
-                };
-            }
-        }
-    }
-
-    // Legacy <a href="/uc?export=download&confirm=...&id=...">Download anyway</a>
-    for tag in find_tags(&text, "a") {
-        if let Some(href) = extract_attr(&tag, "href") {
-            if href.contains("export=download") && (href.contains("confirm=") || href.contains("id=")) {
-                if let Ok(u) = base_url.join(&href) {
-                    if is_drive_host(&u.host) {
-                        return PageKind::ConfirmLink {
-                            url: u.to_string_without_fragment(),
-                            title,
-                        };
-                    }
-                }
-            }
-        }
-    }
-
-    // Embedded "downloadUrl":"https:\/\/drive.usercontent.google.com\/download?id=...\u0026..."
-    for marker in ["\"downloadUrl\":\"", "\"downloadUrl\": \"", "downloadUrl=", "uc?export=download&confirm="] {
-        if let Some(pos) = text.find(marker) {
-            let rest = &text[pos + marker.len()..];
-            let raw: String = if marker.starts_with('"') {
-                let end = rest
-                    .find("\"")
-                    .unwrap_or(rest.len().min(2048));
-                rest[..end].to_owned()
-            } else if marker == "downloadUrl=" {
-                let end = rest
-                    .find(['&', '"', '\'', '<', ' '])
-                    .unwrap_or(rest.len().min(2048));
-                rest[..end].to_owned()
-            } else {
-                let end = rest
-                    .find(['"', '\'', '<', ' '])
-                    .unwrap_or(rest.len().min(2048));
-                format!("https://drive.google.com/{marker}{}", &rest[..end])
-            };
-            let unescaped = unescape_js_string(&raw);
-            let fixed = unescaped.replace("\\u003d", "=").replace("\\u0026", "&");
-            if let Ok(u) = base_url.join(&fixed) {
-                if is_drive_host(&u.host) || u.host.ends_with("googleusercontent.com") {
-                    let mut s = u.to_string_without_fragment();
-                    if s.starts_with("http://") {
-                        s = format!("https://{}", &s["http://".len()..]);
-                    }
-                    return PageKind::EmbeddedUrl { url: s, title };
-                }
-            }
-        }
-    }
-
-    // Generic meta refresh redirect (some CDN gateways use it)
-    if lower.contains("http-equiv=\"refresh\"") || lower.contains("http-equiv='refresh'") || lower.contains("http-equiv=refresh") {
-        for tag in find_tags(&text, "meta") {
-            if extract_attr(&tag, "http-equiv")
-                .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
-            {
-                if let Some(content) = extract_attr(&tag, "content") {
-                    if let Some((_, url_part)) = content.split_once("url=") {
-                        let u = url_part.trim().trim_matches(['\'', '"']);
-                        if let Ok(parsed) = base_url.join(u) {
-                            return PageKind::EmbeddedUrl {
-                                url: parsed.to_string_without_fragment(),
-                                title,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    PageKind::UnknownHtml(clean_page_message(&text, title.as_deref()))
-}
-
-fn unescape_js_string(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.peek().copied() {
-                Some('/') => {
-                    chars.next();
-                    out.push('/');
-                }
-                Some('\\') => {
-                    chars.next();
-                    out.push('\\');
-                }
-                Some('u') => {
-                    chars.next();
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
-                    }
-                }
-                Some(other) => {
-                    chars.next();
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn clean_page_message(text: &str, title: Option<&str>) -> String {
-    // Pull the most informative short human sentence out of Google's error template.
-    let body_text = strip_tags(text);
-    let title_clean = title
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned);
-
-    let mut best: Option<String> = None;
-    for line in body_text.lines() {
-        let l = line.trim();
-        if l.len() < 25 || l.len() > 320 {
-            continue;
-        }
-        let ll = l.to_ascii_lowercase();
-        if ll.contains("too many users have viewed")
-            || ll.contains("quota")
-            || ll.contains("malware")
-            || ll.contains("terms of service")
-            || ll.contains("request access")
-            || ll.contains("permission")
-            || ll.contains("sign in")
-            || ll.contains("try again later")
-        {
-            best = Some(l.to_owned());
-            break;
-        }
-        if best.is_none() && !ll.contains("google drive") && !ll.contains("javascript") {
-            best = Some(l.to_owned());
-        }
-    }
-
-    let detail = best.or_else(|| title_clean.clone());
-    match (title_clean, detail) {
-        (Some(t), Some(d)) if !d.to_ascii_lowercase().contains(&t.to_ascii_lowercase()) => {
-            format!("{t}: {d}")
-        }
-        (_, Some(d)) => d,
-        (Some(t), None) => t,
-        (None, None) => "server returned an HTML page instead of a video file".into(),
-    }
-}
-
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    let mut in_script = false;
-    let mut script_buf = String::new();
-    for ch in html.chars() {
-        if in_script {
-            script_buf.push(ch);
-            if script_buf.len() > 16 {
-                script_buf.remove(0);
-            }
-            let low = script_buf.to_ascii_lowercase();
-            if low.ends_with("</script>") {
-                in_script = false;
-                script_buf.clear();
-            }
-            continue;
-        }
-        if ch == '<' {
-            in_tag = true;
-            out.push('\n');
-            script_buf.clear();
-            script_buf.push('<');
-        } else if in_tag {
-            script_buf.push(ch);
-            if script_buf.len() > 16 {
-                script_buf.remove(0);
-            }
-            if ch == '>' {
-                in_tag = false;
-                if script_buf.to_ascii_lowercase().starts_with("<script") {
-                    in_script = true;
-                }
-                script_buf.clear();
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    unescape_html(&out)
-}
-
-fn find_tags<'a>(text: &'a str, tag_name: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let lower = text.to_ascii_lowercase();
-    let needle = format!("<{tag_name}");
-    let mut from = 0;
-    while let Some(pos) = lower[from..].find(&needle).map(|p| p + from) {
-        let after = pos + needle.len();
-        if after < text.len() {
-            let b = text.as_bytes()[after];
-            if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
-                if let Some(end) = find_tag_end(text, after) {
-                    result.push(text[pos..=end].to_owned());
-                    from = end + 1;
-                    continue;
-                }
-            }
-        }
-        from = after;
-    }
-    result
-}
-
-fn find_tag_end(text: &str, mut i: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut quote = 0u8;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quote != 0 {
-            if b == quote {
-                quote = 0;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = b;
-        } else if b == b'>' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn form_inner<'a>(text: &'a str, open_tag: &str) -> &'a str {
-    let Some(open_pos) = text.find(open_tag) else { return "" };
-    let content_start = open_pos + open_tag.len();
-    let lower = text[content_start..].to_ascii_lowercase();
-    let close_offset = lower.find("</form>").unwrap_or(lower.len());
-    &text[content_start..content_start + close_offset]
-}
-
-fn build_form_url(action: &str, fields: &[(String, String)], base: &Url) -> Result<String, FetchFailure> {
-    let joined = base
-        .join(action)
-        .map_err(|e| FetchFailure::Refused(format!("invalid download form action: {e}")))?;
-    if joined.scheme != "https" && joined.scheme != "http" {
-        return Err(FetchFailure::Refused(format!(
-            "refusing download form with unsupported scheme {}",
-            joined.scheme
-        )));
-    }
-    // Merge existing query parameters on action with form fields (form fields win on duplicate key).
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    if let Some(q) = &joined.query {
-        for part in q.split('&') {
-            if part.is_empty() {
-                continue;
-            }
-            let (k, v) = part.split_once('=').unwrap_or((part, ""));
-            pairs.push((percent_decode(k.as_bytes()), percent_decode_path(v.as_bytes())));
-        }
-    }
-    for (k, v) in fields {
-        if let Some(slot) = pairs.iter_mut().find(|(pk, _)| pk == k) {
-            slot.1 = v.clone();
-        } else {
-            pairs.push((k.clone(), v.clone()));
-        }
-    }
-    let qs = pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode_query(k), percent_encode_query(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let mut base_no_q = joined.clone();
-    base_no_q.query = None;
-    base_no_q.fragment = None;
-    let mut s = base_no_q.to_string_without_fragment();
-    if !qs.is_empty() {
-        s.push('?');
-        s.push_str(&qs);
-    }
-    Ok(s)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Content-Disposition and header helpers
-// ---------------------------------------------------------------------------------------------
-
-fn parse_content_disposition_filename(value: &str) -> Option<String> {
-    // RFC 5987 filename*=UTF-8''... takes priority, then filename="..."
-    for part in value.split(';').skip(1) {
-        let p = part.trim();
-        if let Some(rest) = p.strip_prefix("filename*=") {
-            let val = rest.trim_matches('"');
-            let encoded = val.split_once("''").map(|(_, e)| e).unwrap_or(val);
-            let decoded = percent_decode(encoded.as_bytes());
-            let clean = sanitise_filename(&decoded);
-            if !clean.is_empty() {
-                return Some(clean);
-            }
-        }
-    }
-    for part in value.split(';').skip(1) {
-        let p = part.trim();
-        if p.to_ascii_lowercase().starts_with("filename=") {
-            let raw = p["filename=".len()..].trim().trim_matches('"');
-            let clean = sanitise_filename(&unescape_html(raw));
-            if !clean.is_empty() {
-                return Some(clean);
-            }
-        }
-    }
-    None
-}
-
-fn strong_etag(resp: &HttpResponse) -> Option<String> {
-    let value = resp.header("etag")?.trim();
-    if value.is_empty() || value.starts_with("W/") || value.starts_with("w/") {
-        return None;
-    }
-    if !value.starts_with('"') && !value.starts_with('\'') {
+fn strong_etag(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("w/")) {
         return None;
     }
     Some(value.to_owned())
 }
 
-fn last_modified(resp: &HttpResponse) -> Option<String> {
-    let v = resp.header("last-modified")?.trim();
-    if v.is_empty() || v.starts_with("W/") {
-        None
-    } else {
-        Some(v.to_owned())
+fn read_meta(path: &Path, url: &str) -> PartialMeta {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PartialMeta>(&bytes).ok())
+        .filter(|meta| meta.url == url)
+        .unwrap_or_else(|| PartialMeta {
+            url: url.to_owned(),
+            ..PartialMeta::default()
+        })
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(format!(".tmp.{}", std::process::id()));
+    let temp = PathBuf::from(temp_name);
+    std::fs::write(&temp, &bytes)
+        .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
+    replace_file(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        format!("could not replace {}: {error}", path.display())
+    })
+}
+
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if to.exists() {
+                std::fs::remove_file(to)?;
+                std::fs::rename(from, to)
+            } else {
+                Err(first)
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ContentRange {
+fn reset_partial_file(part: &Path, meta_path: &Path, url: &str) -> Result<(), String> {
+    if part.exists() {
+        std::fs::remove_file(part)
+            .map_err(|error| format!("could not reset partial file {}: {error}", part.display()))?;
+    }
+    let meta = PartialMeta {
+        url: url.to_owned(),
+        ..PartialMeta::default()
+    };
+    write_json_atomic(meta_path, &meta)
+}
+
+/// The staging name stem for one source `key` and `url`.
+///
+/// Two sources sharing an id, or one source whose link changed, never
+/// collide on the same partial file: the URL's hash rides in the name.
+pub fn staging_key(key: &str, url: &str) -> String {
+    let clean: String = key
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let clean = clean.trim_matches('-');
+    let prefix = if clean.is_empty() { "source" } else { clean };
+    format!("{prefix}-{:016x}", fnv1a(url))
+}
+
+/// Removes the staging files for `key` and `url` (partial body, sidecar
+/// and verified copy/receipt).
+pub fn discard_staging(staging_dir: &Path, key: &str, url: &str) {
+    let tag = staging_key(key, url);
+    for suffix in ["part", "json", "verified", "verified.json"] {
+        let _ = std::fs::remove_file(staging_dir.join(format!("{tag}.{suffix}")));
+    }
+}
+
+fn clean_basename(name: &str) -> Option<String> {
+    let base = name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if base.is_empty() || base == "." || base == ".." || base.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(base)
+}
+
+fn extension_of_last(last: &str) -> Option<String> {
+    let extension = last.rsplit_once('.')?.1;
+    if (1..=5).contains(&extension.len()) && extension.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Some(extension.to_ascii_lowercase());
+    }
+    None
+}
+
+fn extension_of_name(name: &str) -> Option<String> {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    extension_of_last(last)
+}
+
+/// The extension a link's own path ends in, one to five letters or
+/// digits, lowercased. `None` when the path names no extension.
+pub fn extension_of(url: &str) -> Option<String> {
+    let path = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    extension_of_last(path.rsplit('/').next().unwrap_or_default())
+}
+
+fn clean_id(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "clip".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn sanitize_stem(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let name = name.trim_matches('-').chars().take(48).collect::<String>();
+    let name = name.trim_matches('-').to_owned();
+    if name.is_empty() {
+        "clip".to_owned()
+    } else {
+        name
+    }
+}
+
+fn stem_of_filename(name: &str) -> Option<String> {
+    let base = clean_basename(name)?;
+    let stem = match base.rfind('.') {
+        Some(dot) if dot > 0 => &base[..dot],
+        _ => base.as_str(),
+    };
+    let stem = stem.trim_end_matches([' ', '.']);
+    (!stem.is_empty()).then(|| stem.to_owned())
+}
+
+/// The title a server filename carries: its basename without extension,
+/// trimmed, at most 120 characters. `None` when nothing readable remains.
+pub fn remote_title(remote_filename: &str) -> Option<String> {
+    let stem = stem_of_filename(remote_filename)?;
+    Some(stem.chars().take(120).collect())
+}
+
+/// The pool's conventional file name for a source (`name-id.ext`), with
+/// the link's own extension when it carries one.
+pub fn file_name(name: &str, id: &str, url: &str) -> String {
+    let stem = sanitize_stem(name);
+    let id = clean_id(id);
+    match extension_of(url) {
+        Some(extension) => format!("{stem}-{id}.{extension}"),
+        None => format!("{stem}-{id}"),
+    }
+}
+
+/// Where a verified clip lands in the library once the server's own
+/// filename and final URL are known: keeps a person's explicit name,
+/// uses the server's own extension (Drive's `Content-Disposition`
+/// carries `.mp4` where a share link has none), and never carries
+/// directory parts.
+pub fn target_file_name(
+    source_name: &str,
+    id: &str,
+    url: &str,
+    remote_filename: Option<&str>,
+    final_url: &str,
+) -> String {
+    let auto = is_auto_name(source_name, url);
+    let stem = match remote_filename.filter(|_| auto).and_then(stem_of_filename) {
+        Some(remote_stem) => sanitize_stem(&remote_stem),
+        None => sanitize_stem(source_name),
+    };
+    let extension = remote_filename
+        .and_then(extension_of_name)
+        .or_else(|| extension_of(final_url))
+        .or_else(|| extension_of(url));
+    let id = clean_id(id);
+    match extension {
+        Some(extension) => format!("{stem}-{id}.{extension}"),
+        None => format!("{stem}-{id}"),
+    }
+}
+
+/// A fallback name for a clip whose person gave none: for Google Drive
+/// `"Drive "` plus the first six characters of the file's id (never
+/// `"view"`), otherwise the last file word of the link or its host.
+pub fn derived_name(url: &str) -> String {
+    if let Ok(info) = url_info(url) {
+        if is_drive_host(&info.host) {
+            return match drive_target(url) {
+                Ok(Some(target)) => {
+                    let prefix: String = target.id.chars().take(6).collect();
+                    format!("Drive {prefix}")
+                }
+                _ => info.host.clone(),
+            };
+        }
+        let trimmed = info.path.trim_end_matches('/');
+        let last = trimmed.rsplit('/').next().unwrap_or_default();
+        let stem = last.rsplit_once('.').map(|(s, _)| s).unwrap_or(last);
+        if stem.chars().count() >= 3 {
+            return stem.to_owned();
+        }
+        return info.host;
+    }
+    let host = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    host.split('/').next().unwrap_or(host).to_owned()
+}
+
+/// Whether `name` is one this app derived from the link (or an old
+/// build's generic Drive name such as `"view"`), rather than typed by a
+/// person.
+pub fn is_auto_name(name: &str, url: &str) -> bool {
+    let name = name.trim();
+    if name == derived_name(url) {
+        return true;
+    }
+    let is_drive = url_info(url)
+        .map(|info| is_drive_host(&info.host))
+        .unwrap_or(false);
+    is_drive
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "view" | "open" | "uc" | "download" | "drive"
+        )
+}
+
+fn slice_at(text: &str, from: usize, to: usize) -> &str {
+    let len = text.len();
+    let mut a = from.min(len);
+    let mut b = to.min(len).max(a);
+    while a > 0 && !text.is_char_boundary(a) {
+        a -= 1;
+    }
+    while b > a && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    &text[a..b]
+}
+
+fn bytes_slice(bytes: &[u8], from: usize, to: usize) -> &[u8] {
+    bytes.get(from..to).unwrap_or(&[])
+}
+
+fn find_ci_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from >= haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+        .map(|offset| from + offset)
+}
+
+fn tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (index, &byte) in bytes.iter().enumerate().skip(from) {
+        match quote {
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+fn attrs_of_tag(tag: &str) -> Vec<(String, String)> {
+    let bytes = tag.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+        i += 1;
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            break;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+        {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let name = String::from_utf8_lossy(bytes_slice(bytes, start, i)).to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = String::from_utf8_lossy(bytes_slice(bytes, vstart, i)).into_owned();
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                value = String::from_utf8_lossy(bytes_slice(bytes, vstart, i)).into_owned();
+            }
+        }
+        if !out.iter().any(|(held, _)| held == &name) {
+            out.push((name, unescape_html(&value)));
+        }
+    }
+    out
+}
+
+fn attr(attrs: &[(String, String)], name: &str) -> Option<String> {
+    attrs
+        .iter()
+        .find(|(held, _)| held == name)
+        .map(|(_, value)| value.clone())
+}
+
+fn unescape_html(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let mut semi = None;
+        for (j, &byte) in bytes
+            .iter()
+            .enumerate()
+            .take((i + 34).min(bytes.len()))
+            .skip(i + 1)
+        {
+            if byte == b';' {
+                semi = Some(j);
+                break;
+            }
+            if byte.is_ascii_whitespace() || byte == b'&' || byte == b'<' {
+                break;
+            }
+        }
+        let Some(end) = semi else {
+            out.push(b'&');
+            i += 1;
+            continue;
+        };
+        let body = &bytes[i + 1..end];
+        let replacement: Option<Vec<u8>> = match body {
+            b"amp" => Some(b"&".to_vec()),
+            b"quot" => Some(b"\"".to_vec()),
+            b"apos" | b"#39" => Some(b"'".to_vec()),
+            b"lt" => Some(b"<".to_vec()),
+            b"gt" => Some(b">".to_vec()),
+            b"nbsp" => Some(b" ".to_vec()),
+            _ => {
+                if let Some(num) = body.strip_prefix(b"#") {
+                    let parsed = if let Some(hex) =
+                        num.strip_prefix(b"x").or_else(|| num.strip_prefix(b"X"))
+                    {
+                        std::str::from_utf8(hex)
+                            .ok()
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    } else {
+                        std::str::from_utf8(num)
+                            .ok()
+                            .and_then(|d| d.parse::<u32>().ok())
+                    };
+                    parsed
+                        .and_then(char::from_u32)
+                        .filter(|c| *c != '\0')
+                        .map(|c| {
+                            let mut buf = [0u8; 4];
+                            c.encode_utf8(&mut buf).as_bytes().to_vec()
+                        })
+                } else {
+                    None
+                }
+            }
+        };
+        match replacement {
+            Some(rep) => {
+                out.extend_from_slice(&rep);
+                i = end + 1;
+            }
+            None => {
+                out.push(b'&');
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_tags(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_tag = false;
+    for &b in bytes {
+        if b == b'<' {
+            in_tag = true;
+        } else if b == b'>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(b);
+        }
+    }
+    String::from_utf8_lossy(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn looks_like_html(head: &[u8]) -> bool {
+    let mut rest = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    loop {
+        rest = rest
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|first| &rest[first..])
+            .unwrap_or(rest);
+        if rest.starts_with(b"<!--")
+            && let Some(close) = find_ci_from(rest, b"-->", 4)
+        {
+            rest = &rest[close + 3..];
+            continue;
+        }
+        break;
+    }
+    let head: Vec<u8> = rest
+        .iter()
+        .take(512)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    [
+        b"<!doctype html".as_slice(),
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<title",
+        b"<form",
+        b"<meta",
+    ]
+    .iter()
+    .any(|marker| head.starts_with(marker))
+}
+
+fn page_title(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let open = find_ci_from(bytes, b"<title", 0)?;
+    let start = tag_end(bytes, open + 6)? + 1;
+    let close = find_ci_from(bytes, b"</title>", start)?;
+    let inner = slice_at(html, start, close);
+    let title = unescape_html(&strip_tags(inner));
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.chars().take(200).collect())
+}
+
+fn read_html(
+    reader: &mut BufReader<Box<dyn Read + Send + Sync>>,
+    cancel: &AtomicBool,
+) -> Result<String, Stop> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.take(MAX_HTML_BYTES + 1).read_to_end(&mut bytes)
+    }));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Stop::Cancelled);
+    }
+    match read {
+        Ok(Ok(_)) => {
+            if bytes.len() as u64 > MAX_HTML_BYTES {
+                return Err(Stop::permanent(
+                    "the download page is unexpectedly large".to_owned(),
+                ));
+            }
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => Err(Stop::transient(
+            "the connection dropped while reading a download page".to_owned(),
+            false,
+        )),
+    }
+}
+
+fn peek_head(reader: &mut BufReader<Box<dyn Read + Send + Sync>>) -> Result<Vec<u8>, String> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader
+            .fill_buf()
+            .map(|buffer| buffer[..buffer.len().min(PEEK_BYTES)].to_vec())
+    }));
+    match result {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(format!("could not read the response body: {error}")),
+        Err(_) => Err("response stream ended before its announced length".to_owned()),
+    }
+}
+
+fn percent_decode_strict(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn param_value(header: &str, param: &str) -> Option<String> {
+    let bytes = header.as_bytes();
+    let needle = format!("{param}=");
+    let mut from = 0;
+    while let Some(pos) = find_ci_from(bytes, needle.as_bytes(), from) {
+        let boundary_ok = pos == 0 || matches!(bytes[pos - 1], b';' | b' ' | b'\t');
+        from = pos + needle.len();
+        if !boundary_ok {
+            continue;
+        }
+        let mut i = pos + needle.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let q = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            return Some(String::from_utf8_lossy(bytes_slice(bytes, start, i)).into_owned());
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != b';' {
+            i += 1;
+        }
+        return Some(
+            String::from_utf8_lossy(bytes_slice(bytes, start, i))
+                .trim()
+                .to_owned(),
+        );
+    }
+    None
+}
+
+fn filename_from_disposition(header: &str) -> Option<String> {
+    if let Some(encoded) = param_value(header, "filename*") {
+        let raw = encoded
+            .split_once("''")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&encoded);
+        let decoded = percent_decode_strict(raw);
+        if let Some(clean) = clean_basename(&decoded) {
+            return Some(clean);
+        }
+    }
+    param_value(header, "filename").and_then(|value| clean_basename(&value))
+}
+
+fn extract_page_filename(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let mut pos = 0;
+    while let Some(open) = find_ci_from(bytes, b"<input", pos) {
+        let Some(end) = tag_end(bytes, open + 6) else {
+            break;
+        };
+        pos = end + 1;
+        let attrs = attrs_of_tag(slice_at(html, open, end + 1));
+        if attr(&attrs, "name").is_some_and(|n| n.eq_ignore_ascii_case("filename"))
+            && let Some(value) = attr(&attrs, "value").and_then(|v| clean_basename(&v))
+        {
+            return Some(value);
+        }
+    }
+    // Drive's confirmation pages carry "<filename> - Google Drive" in
+    // their title; never mistake an error page's own title for a file.
+    let title = page_title(html)?;
+    let suffix = " - Google Drive";
+    if title.len() > suffix.len() && title.to_ascii_lowercase().ends_with(" - google drive") {
+        let stem = title[..title.len() - suffix.len()].trim();
+        if !stem.is_empty() && !stem.to_ascii_lowercase().contains("google drive") {
+            return clean_basename(stem);
+        }
+    }
+    None
+}
+
+fn unescape_json_string(raw: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        let Some(&esc) = raw.get(i + 1) else {
+            break;
+        };
+        i += 2;
+        match esc {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'u' => {
+                if i + 4 <= raw.len()
+                    && let Ok(hex) = std::str::from_utf8(&raw[i..i + 4])
+                    && let Ok(code) = u32::from_str_radix(hex, 16)
+                {
+                    i += 4;
+                    let mut ch = char::from_u32(code);
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && raw.get(i..i + 2) == Some(b"\\u")
+                        && i + 6 <= raw.len()
+                        && let Ok(low_hex) = std::str::from_utf8(&raw[i + 2..i + 6])
+                        && let Ok(low) = u32::from_str_radix(low_hex, 16)
+                        && (0xDC00..=0xDFFF).contains(&low)
+                        && let Some(paired) =
+                            char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
+                    {
+                        ch = Some(paired);
+                        i += 6;
+                    }
+                    if let Some(ch) = ch.filter(|c| *c != '\0') {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    continue;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+enum DriveStep {
+    Next(String),
+    Fail(String),
+}
+
+fn parse_drive_step(html: &str, page_url: &str) -> DriveStep {
+    let bytes = html.as_bytes();
+
+    // 1. The modern confirmation form: <form id="download-form" ...>.
+    let mut pos = 0;
+    while let Some(open) = find_ci_from(bytes, b"<form", pos) {
+        let Some(end) = tag_end(bytes, open + 5) else {
+            break;
+        };
+        pos = end + 1;
+        let tag = slice_at(html, open, end + 1);
+        let attrs = attrs_of_tag(tag);
+        let action = attr(&attrs, "action").unwrap_or_else(|| page_url.to_owned());
+        let form_id = attr(&attrs, "id").unwrap_or_default();
+        let close = find_ci_from(bytes, b"</form>", end + 1).unwrap_or(bytes.len());
+
+        let mut params: Vec<(String, String)> = Vec::new();
+        let mut inner = end + 1;
+        while inner < close {
+            let Some(input_open) = find_ci_from(bytes, b"<input", inner) else {
+                break;
+            };
+            if input_open >= close {
+                break;
+            }
+            let Some(input_end) = tag_end(bytes, input_open + 6) else {
+                break;
+            };
+            inner = input_end + 1;
+            if input_end > close {
+                break;
+            }
+            let input_attrs = attrs_of_tag(slice_at(html, input_open, input_end + 1));
+            let input_type = attr(&input_attrs, "type")
+                .unwrap_or_else(|| "text".to_owned())
+                .to_ascii_lowercase();
+            // Only hidden inputs: <input type="submit"> has no name of its
+            // own to contribute, and buttons never go in a form GET.
+            if input_type != "hidden" {
+                continue;
+            }
+            if let Some(name) = attr(&input_attrs, "name").filter(|n| !n.is_empty()) {
+                let value = attr(&input_attrs, "value").unwrap_or_default();
+                params.push((name, value));
+            }
+        }
+        let has_confirm = params.iter().any(|(k, _)| k == "confirm");
+        let has_id = params.iter().any(|(k, _)| k == "id");
+        let has_export = params.iter().any(|(k, _)| k == "export");
+        let action_lower = action.to_ascii_lowercase();
+        let downloadish = form_id.eq_ignore_ascii_case("download-form")
+            || action_lower.contains("download")
+            || (has_confirm && (has_id || has_export));
+        if !downloadish || params.is_empty() {
+            continue;
+        }
+        if !has_confirm {
+            params.push(("confirm".to_owned(), "t".to_owned()));
+        }
+        if !has_export && !action_lower.contains("export=") {
+            params.insert(0, ("export".to_owned(), "download".to_owned()));
+        }
+        let Ok(abs_action) = join_url(page_url, &action) else {
+            continue;
+        };
+        let mut merged: Vec<(String, String)> = url_info(&abs_action)
+            .map(|info| info.query_pairs)
+            .unwrap_or_default();
+        for (key, value) in params {
+            if let Some(slot) = merged.iter_mut().find(|(held, _)| *held == key) {
+                slot.1 = value;
+            } else {
+                merged.push((key, value));
+            }
+        }
+        let base = abs_action.split(['?', '#']).next().unwrap_or(&abs_action);
+        let query = merged
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode_component(k), encode_component(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let next_url = if query.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}?{query}")
+        };
+        if url_info(&next_url).is_ok() {
+            return DriveStep::Next(next_url);
+        }
+    }
+
+    // 2. Older confirmation pages link directly to /uc?export=download&confirm=...
+    for strict in [true, false] {
+        let mut pos = 0;
+        while let Some(open) = find_ci_from(bytes, b"<a", pos) {
+            let Some(end) = tag_end(bytes, open + 2) else {
+                break;
+            };
+            pos = end + 1;
+            let attrs = attrs_of_tag(slice_at(html, open, end + 1));
+            let Some(href) = attr(&attrs, "href") else {
+                continue;
+            };
+            let lower = href.to_ascii_lowercase();
+            let matches = if strict {
+                lower.contains("confirm=") && lower.contains("download")
+            } else {
+                lower.contains("export=download")
+            };
+            if !matches {
+                continue;
+            }
+            let Ok(next_url) = join_url(page_url, &href) else {
+                continue;
+            };
+            if url_info(&next_url).is_ok() {
+                return DriveStep::Next(next_url);
+            }
+        }
+    }
+
+    // 3. Embedded viewer data sometimes carries "downloadUrl":"...\u0026...".
+    if let Some(key_pos) = find_ci_from(bytes, b"\"downloadurl\"", 0) {
+        let mut i = key_pos + b"\"downloadurl\"".len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                let start = i;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i <= bytes.len() {
+                    let decoded = unescape_json_string(bytes_slice(bytes, start, i));
+                    if let Ok(next_url) = join_url(page_url, &decoded)
+                        && url_info(&next_url).is_ok()
+                    {
+                        return DriveStep::Next(next_url);
+                    }
+                }
+            }
+        }
+    }
+
+    DriveStep::Fail(
+        "Google Drive returned a web page with no download button: the file may be private, in a folder link, or blocked. Check that it is shared as 'Anyone with the link'"
+            .to_owned(),
+    )
+}
+
+fn element_after_marker(html: &str, marker: &str) -> Option<String> {
+    let start = find_ci_from(html.as_bytes(), marker.as_bytes(), 0)?;
+    let gt = tag_end(html.as_bytes(), start)?;
+    let rest = slice_at(html, gt + 1, (gt + 900).min(html.len()));
+    let end = find_ci_from(rest.as_bytes(), b"<", 0).unwrap_or(rest.len());
+    let text = unescape_html(&strip_tags(slice_at(rest, 0, end)));
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn drive_page_error(html: &str, page_url: &str) -> Option<String> {
+    let host_signin = url_info(page_url)
+        .map(|info| is_signin_host(&info.host))
+        .unwrap_or(false);
+    let lower = html.to_ascii_lowercase();
+    if host_signin
+        || lower.contains("<title>sign in")
+        || (lower.contains("accounts.google.com") && lower.contains("signin"))
+    {
+        return Some(SIGN_IN_MESSAGE.to_owned());
+    }
+    let quota = lower.contains("too many users have viewed or downloaded this file recently")
+        || lower.contains("download quota for this file")
+        || lower.contains("quota exceeded")
+        || lower.contains("quota has been exceeded");
+    if quota {
+        let detail = element_after_marker(html, "uc-error-subcaption")
+            .or_else(|| element_after_marker(html, "uc-error-caption"))
+            .unwrap_or_else(|| {
+                "Too many users have viewed or downloaded this file recently".to_owned()
+            });
+        return Some(format!(
+            "Google Drive's download quota for this file is exceeded ({detail}). Try again later, or copy the file to your own Google Drive and share that copy."
+        ));
+    }
+    if let Some(caption) = element_after_marker(html, "uc-error-caption") {
+        return Some(format!("Google Drive could not serve this file: {caption}"));
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ContentSpan {
     start: u64,
     end: u64,
     total: Option<u64>,
 }
 
-fn parse_content_range(value: &str) -> Option<ContentRange> {
-    let rest = value.trim().strip_prefix("bytes ").or_else(|| value.trim().strip_prefix("BYTES "))?;
-    let (span, total_s) = rest.split_once('/')?;
-    if span == "*" {
+fn parse_content_range(header: &str) -> Option<ContentSpan> {
+    let trimmed = header.trim();
+    if trimmed.len() < 7
+        || !trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bytes "))
+    {
         return None;
     }
-    let (start_s, end_s) = span.split_once('-')?;
-    let start: u64 = start_s.trim().parse().ok()?;
-    let end: u64 = end_s.trim().parse().ok()?;
+    let rest = &trimmed[6..];
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.trim().split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
     if end < start {
         return None;
     }
-    let total = if total_s.trim() == "*" {
-        None
-    } else {
-        Some(total_s.trim().parse().ok()?)
+    let total = match total.trim() {
+        "*" => None,
+        other => other.parse::<u64>().ok(),
     };
-    Some(ContentRange { start, end, total })
+    Some(ContentSpan { start, end, total })
 }
 
-fn content_range_total(resp: &HttpResponse) -> Option<u64> {
-    resp.header("content-range")
-        .and_then(|v| v.split_once('/').and_then(|(_, t)| t.trim().parse::<u64>().ok()))
+fn total_from_416(header: &str) -> Option<u64> {
+    let rest = header.trim();
+    if !rest
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bytes */"))
+    {
+        return None;
+    }
+    rest[8..].trim().parse::<u64>().ok()
 }
 
-fn content_length(resp: &HttpResponse) -> Option<u64> {
-    resp.header("content-length")?.trim().parse::<u64>().ok()
+#[derive(Debug)]
+enum Stop {
+    Cancelled,
+    Permanent(String),
+    Retry {
+        message: String,
+        retryable: bool,
+        reset_partial: bool,
+        retry_after: Option<Duration>,
+    },
 }
 
-// ---------------------------------------------------------------------------------------------
-// Download engine
-// ---------------------------------------------------------------------------------------------
+impl Stop {
+    fn permanent(message: String) -> Self {
+        Self::Permanent(message)
+    }
+
+    fn transient(message: String, reset_partial: bool) -> Self {
+        Self::Retry {
+            message,
+            retryable: true,
+            reset_partial,
+            retry_after: None,
+        }
+    }
+
+    fn from_http(error: HttpError) -> Self {
+        Self::Retry {
+            message: error.message,
+            retryable: error.retryable,
+            reset_partial: false,
+            retry_after: None,
+        }
+    }
+}
+
+enum StreamError {
+    Cancelled,
+    Read(String),
+    Write(String),
+}
+
+fn part_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Streams one response body into `.part` starting at `write_offset`.
+///
+/// Returns exact bytes kept from this body on a clean read. On error or
+/// panic inside ureq's reader, returns why; whatever was already written
+/// to disk stays on disk for a later `Range` resume. File length is set
+/// to `write_offset` before writing, so a start over from zero never
+/// leaves an old tail behind.
+#[allow(clippy::too_many_arguments)]
+fn stream_body(
+    part_path: &Path,
+    write_offset: u64,
+    expected: Option<u64>,
+    reader: &mut BufReader<Box<dyn Read + Send + Sync>>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, StreamError> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(part_path)
+            .map_err(|e| StreamError::Write(e.to_string()))?;
+        file.seek(SeekFrom::Start(write_offset))
+            .map_err(|e| StreamError::Write(e.to_string()))?;
+        file.set_len(write_offset)
+            .map_err(|e| StreamError::Write(e.to_string()))?;
+        let mut buffer = vec![0u8; BUFFER_BYTES];
+        let mut read_so_far = 0u64;
+        let mut reported = 0u64;
+        progress(write_offset, expected.unwrap_or(0));
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(StreamError::Cancelled);
+            }
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|e| StreamError::Read(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|e| StreamError::Write(e.to_string()))?;
+            read_so_far += read as u64;
+            if read_so_far - reported >= REPORT_EVERY {
+                reported = read_so_far;
+                progress(write_offset + read_so_far, expected.unwrap_or(0));
+            }
+            if expected.is_some_and(|exp| read_so_far >= exp) {
+                break;
+            }
+        }
+        let kept = expected.map_or(read_so_far, |exp| exp.min(read_so_far));
+        file.set_len(write_offset + kept)
+            .map_err(|e| StreamError::Write(e.to_string()))?;
+        file.flush()
+            .map_err(|e| StreamError::Write(e.to_string()))?;
+        drop(file);
+        Ok(kept)
+    }));
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err(StreamError::Read(
+            "response stream ended before its announced length".to_owned(),
+        )),
+    }
+}
+
+/// Downloads `url` into `staging_dir` at original quality, verifies it
+/// with `verify`, and returns the staged verified file and its original
+/// filename.
+///
+/// `key` identifies the source in the caller's library (part of the
+/// staging file names, alongside a hash of `url`). Partial bytes survive
+/// cancellation and process restarts and are resumed with `Range`.
+/// `progress` is called with `(bytes_received, total_expected_or_0)`.
+/// `http` must not follow redirects on its own (see [`HttpGet`]).
+pub fn fetch(
+    url: &str,
+    staging_dir: &Path,
+    key: &str,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+    http: &HttpGet<'_>,
+    verify: &VerifyFn<'_>,
+) -> Result<Fetched, FetchFailure> {
+    let trimmed = url.trim();
+    validate_source_url(trimmed).map_err(FetchFailure::Failed)?;
+    let drive = drive_target(trimmed).map_err(FetchFailure::Failed)?;
+    let (start_url, referer) = match &drive {
+        Some(target) => (
+            target.canonical_url(),
+            Some("https://drive.google.com/".to_owned()),
+        ),
+        None => (trimmed.to_owned(), None),
+    };
+    fetch_for(
+        trimmed,
+        drive,
+        start_url,
+        referer,
+        staging_dir,
+        key,
+        cancel,
+        progress,
+        http,
+        verify,
+    )
+}
 
 struct StagePaths {
     part: PathBuf,
@@ -1600,1226 +1673,1658 @@ struct StagePaths {
     verified_meta: PathBuf,
 }
 
-fn stage_paths(dir: &Path, key: &str) -> StagePaths {
-    StagePaths {
-        part: dir.join(format!("{key}.part")),
-        meta: dir.join(format!("{key}.part.json")),
-        verified: dir.join(format!("{key}.verified")),
-        verified_meta: dir.join(format!("{key}.verified.json")),
-    }
-}
-
-impl StagePaths {
-    fn path(&self, suffix: &str) -> PathBuf {
-        match suffix {
-            "part" => self.part.clone(),
-            "json" => self.meta.clone(),
-            "verified" => self.verified.clone(),
-            _ => self.verified_meta.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Default)]
-struct PartMeta {
-    url: String,
-    #[serde(default)]
-    etag: Option<String>,
-    #[serde(default)]
-    last_modified: Option<String>,
-    #[serde(default)]
-    file_name: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct VerifiedMeta {
-    bytes: u64,
-    file_name: String,
-}
-
-const MAX_REDIRECTS: usize = 10;
-const MAX_HTML_ROUNDS: usize = 4;
-const MAX_ATTEMPTS_PER_URL: u32 = 4;
-
-/// Fetches `url` at original quality into `staging_dir` and verifies it with `verify`.
-///
-/// # Arguments
-/// * `url` — the shared link (Drive share URL, Dropbox link, or direct media URL).
-/// * `staging_dir` — scratch directory for `.part`, resume metadata and the verified output.
-/// * `key` — unique per-source key (see [`staging_key`]); names the scratch files.
-/// * `cancel` — atomic flag polled between chunks and before retries; cancelling keeps partial bytes.
-/// * `progress` — called with `(downloaded_bytes, total_bytes_if_known)` as bytes arrive.
-/// * `http` — transport used for GET requests (redirects are not followed by the transport itself).
-/// * `verify` — deep content check (probe + decode) run before the file is reported as fetched.
-///
-/// # Errors
-/// Returns [`FetchFailure::Cancelled`] when cancelled, `Refused` for non-video endpoints (folders,
-/// quota pages, permission walls), `Verify` when even a clean re-download yields undecodable bytes,
-/// or `Http`/`Io` for transport and disk failures.
-pub fn fetch<H: HttpGet, V: VerifyFile, P: Fn(u64, Option<u64>)>(
+#[allow(clippy::too_many_arguments)]
+fn fetch_for(
     url: &str,
+    drive: Option<DriveTarget>,
+    start_url: String,
+    start_referer: Option<String>,
     staging_dir: &Path,
     key: &str,
     cancel: &AtomicBool,
-    progress: P,
-    http: &H,
-    verify: &V,
+    progress: &mut dyn FnMut(u64, u64),
+    http: &HttpGet<'_>,
+    verify: &VerifyFn<'_>,
 ) -> Result<Fetched, FetchFailure> {
-    fs::create_dir_all(staging_dir)?;
-    let paths = stage_paths(staging_dir, key);
-    let canonical = canonical_initial_url(url);
-
-    // Fast path: a previously completed and verified download for this exact source key.
-    if paths.verified.exists() {
-        let len = fs::metadata(&paths.verified).map(|m| m.len()).unwrap_or(0);
-        if len > 0 {
-            if let Ok(meta_raw) = fs::read_to_string(&paths.verified_meta) {
-                if let Ok(vm) = serde_json::from_str::<VerifiedMeta>(&meta_raw) {
-                    if vm.bytes == len && verify.verify(&paths.verified).is_ok() {
-                        let final_name = target_file_name(&canonical, vm.file_name.as_str().into(), None);
-                        progress(len, Some(len));
-                        return Ok(Fetched {
-                            path: paths.verified.clone(),
-                            file_name: final_name,
-                            bytes: len,
-                        });
-                    }
-                }
-            }
-            // Stale verified file without matching receipt — remove so it can never be mistaken for done.
-            let _ = fs::remove_file(&paths.verified);
-            let _ = fs::remove_file(&paths.verified_meta);
-        }
-    }
-
-    let mut last_err: Option<FetchFailure> = None;
-
-    for attempt in 0..MAX_ATTEMPTS_PER_URL {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FetchFailure::Cancelled);
-        }
-        match attempt_once(
-            &canonical,
-            &paths,
-            cancel,
-            &progress,
-            http,
-            verify,
-            attempt,
-        ) {
-            Ok(done) => {
-                let _ = fs::remove_file(&paths.part);
-                let _ = fs::remove_file(&paths.meta);
-                return Ok(done);
-            }
-            Err(FetchFailure::Cancelled) => return Err(FetchFailure::Cancelled),
-            Err(e) => {
-                let retryable = match &e {
-                    FetchFailure::Http(h) => h.retryable,
-                    FetchFailure::Io(_) => false,
-                    FetchFailure::Refused(_) => false,
-                    FetchFailure::Verify(_) | FetchFailure::Cancelled => false,
-                };
-                if let FetchFailure::Verify(VerifyError::NotVideo(msg)) = &e {
-                    // Clean partial so no future resume can append to garbage, then surface clearly.
-                    reset_partial(&paths);
-                    return Err(FetchFailure::Refused(msg.clone()));
-                }
-                last_err = Some(e);
-                if !retryable || attempt + 1 >= MAX_ATTEMPTS_PER_URL {
-                    break;
-                }
-                // Backoff briefly, polling cancel every 100ms so cancel stays responsive.
-                let delay_ms = 500u64 << attempt.min(3);
-                let slept = wait_with_cancel(Duration::from_millis(delay_ms), cancel);
-                if !slept {
-                    return Err(FetchFailure::Cancelled);
-                }
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| FetchFailure::Refused("download failed".into())))
-}
-
-fn reset_partial(paths: &StagePaths) {
-    let _ = fs::remove_file(&paths.part);
-    let _ = fs::remove_file(&paths.meta);
-}
-
-fn wait_with_cancel(dur: Duration, cancel: &AtomicBool) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < dur {
-        if cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        let remaining = dur.saturating_sub(start.elapsed());
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
-    }
-    !cancel.load(Ordering::Relaxed)
-}
-
-struct AttemptContext {
-    url: String,
-    jars: CookieJar,
-    referer: Option<String>,
-    html_rounds: usize,
-    redirects_this_round: usize,
-    server_name: Option<String>,
-    remote_title: Option<String>,
-    /// Once a form / confirm / embedded URL has been resolved we must stop treating HTML as interstitials
-    /// forever and reject any further HTML outright (a video URL should not bounce between HTML pages).
-    committed_to_download: bool,
-    range_supported_seen: bool,
-}
-
-fn attempt_once<H: HttpGet, V: VerifyFile, P: Fn(u64, Option<u64>)>(
-    initial_url: &str,
-    paths: &StagePaths,
-    cancel: &AtomicBool,
-    progress: &P,
-    http: &H,
-    verify: &V,
-    attempt_no: u32,
-) -> Result<Fetched, FetchFailure> {
-    let mut ctx = AttemptContext {
-        url: initial_url.to_owned(),
-        jars: CookieJar::default(),
-        referer: None,
-        html_rounds: 0,
-        redirects_this_round: 0,
-        server_name: None,
-        remote_title: None,
-        committed_to_download: false,
-        range_supported_seen: false,
+    std::fs::create_dir_all(staging_dir).map_err(|error| {
+        FetchFailure::Failed(format!(
+            "could not make staging folder {}: {error}",
+            staging_dir.display()
+        ))
+    })?;
+    let tag = staging_key(key, url);
+    let paths = StagePaths {
+        part: staging_dir.join(format!("{tag}.part")),
+        meta: staging_dir.join(format!("{tag}.json")),
+        verified: staging_dir.join(format!("{tag}.verified")),
+        verified_meta: staging_dir.join(format!("{tag}.verified.json")),
     };
 
-    // If we already have a non-empty `.part` with resume metadata and this is attempt 0, try to resume it.
-    let mut resume_meta: Option<PartMeta> = load_part_meta(paths).filter(|m| m.url == ctx.url || is_drive_host(&host_of(&m.url)));
+    // A verified download from an earlier press is still sitting here:
+    // hand it over without touching the network.
+    if let Some(mark) = std::fs::read(&paths.verified_meta)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<VerifiedMark>(&bytes).ok())
+        .filter(|mark| mark.url == url && mark.bytes > 0)
+        && paths.verified.is_file()
+        && part_len(&paths.verified) == mark.bytes
+    {
+        progress(mark.bytes, mark.bytes);
+        return Ok(Fetched {
+            staged: paths.verified,
+            remote_filename: mark.remote_filename,
+            final_url: mark.final_url,
+            bytes: mark.bytes,
+        });
+    }
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FetchFailure::Cancelled);
-        }
+    // A complete `.part` left behind by a crash between finishing and
+    // renaming is verified locally and kept, also without network.
+    let meta = read_meta(&paths.meta, url);
+    let existing = part_len(&paths.part);
+    if existing > 0 && meta.total == Some(existing) && verify(&paths.part).is_ok() {
+        return finish_verified(
+            &paths,
+            url,
+            meta.remote_filename,
+            start_url.clone(),
+            progress,
+        );
+    }
 
-        let local_len = fs::metadata(&paths.part).map(|m| m.len()).unwrap_or(0);
-        let mut headers: Vec<(String, String)> = vec![
-            ("User-Agent".into(), user_agent().into()),
-            ("Accept".into(), "video/*,*/*;q=0.8".into()),
-            // Never let transparent gzip/br inflate our byte counts or break Range offsets.
-            ("Accept-Encoding".into(), "identity".into()),
-        ];
-        if let Some(cookie) = ctx.jars.header_for(&Url::parse(&ctx.url).map_err(|e| FetchFailure::Refused(e))? ) {
-            headers.push(("Cookie".into(), cookie));
-        }
-        if let Some(ref r) = ctx.referer {
-            headers.push(("Referer".into(), r.clone()));
-        }
-
-        let mut want_range_from: Option<u64> = None;
-        if local_len > 0 && !ctx.committed_to_download {
-            if let Some(meta) = &resume_meta {
-                // Only resume a partial whose URL matches our current target or that we know came from this chain.
-                let validator = meta.etag.clone().or_else(|| meta.last_modified.clone());
-                if let Some(v) = validator {
-                    headers.push(("Range".into(), format!("bytes={local_len}-")));
-                    headers.push(("If-Range".into(), v));
-                    want_range_from = Some(local_len);
-                } else {
-                    // Without an ETag/Last-Modified we cannot prove the server didn't change the file underneath us.
-                    reset_partial(paths);
-                }
-            } else {
-                // A `.part` from an interrupted run that has metadata missing — restart cleanly.
-                reset_partial(paths);
-            }
-        }
-
-        let current_url = Url::parse(&ctx.url).map_err(|e| FetchFailure::Refused(e))?;
-        let resp = http
-            .get(&ctx.url, &headers)
-            .map_err(|e| FetchFailure::Http(e))?;
-        let status = resp.status();
-
-        // Store cookies from every response (including 206/302/interstitials) before branching.
-        for sc in resp.all("set-cookie") {
-            ctx.jars.store(&current_url, sc);
-        }
-
-        if (300..400).contains(&status) {
-            drop(resp);
-            if ctx.redirects_this_round >= MAX_REDIRECTS {
-                return Err(FetchFailure::Refused(
-                    "download link redirected too many times (possible redirect loop)".into(),
-                ));
-            }
-            let location = headers_location_redirect(&resp_ref_guard(), "");
-            let _ = location;
-            return handle_redirect(status, ctx, paths, cancel, progress, http, verify, local_len);
-        }
-
-        if status == 416 && want_range_from.is_some() {
-            // Server says our byte offset is unsatisfiable.
-            let total = content_range_total(&resp);
-            drop(resp);
-            if let Some(total_size) = total {
-                if total_size == local_len && local_len > 0 {
-                    // We actually already have all the bytes! Verify what we have on disk.
-                    return finish_and_verify(paths, initial_url, ctx.server_name.clone(), ctx.remote_title.clone(), local_len, progress, verify);
-                }
-                if total_size < local_len {
-                    // Local partial is longer than remote object — partial is stale/corrupt, start over.
-                    reset_partial(paths);
-                    continue;
-                }
-            }
-            // Server can't satisfy resume; start fresh from 0 once.
-            reset_partial(paths);
-            resume_meta = None;
-            continue;
-        }
-
-        if status == 429 || status == 503 || status == 502 || status == 500 {
-            let head = peek_limited(resp, 4096);
-            let msg = String::from_utf8_lossy(&head);
-            let retryable = status != 500 || !looks_like_html_str(&msg);
-            drop(resp);
-            return Err(FetchFailure::Http(HttpError {
-                message: format!("server returned HTTP {status} while downloading ({})", snippet(&msg)),
-                retryable,
-            }));
-        }
-
-        if status == 401 || status == 403 {
-            let (head, hdrs) = drain_head(resp, 32 * 1024);
-            let is_html = hdrs.iter().any(|(k, v)| k == "content-type" && v.to_ascii_lowercase().contains("html"))
-                || looks_like_html_bytes(&head);
-            if is_html {
-                let page_kind = classify_html_page(&head, &current_url);
-                return Err(FetchFailure::Refused(match page_kind {
-                    PageKind::QuotaOrAbuse(m) => format!("Google Drive refused the download: {m}"),
-                    PageKind::Permission(m) => format!("this link isn't publicly downloadable: {m}"),
-                    _ => format!("access denied (HTTP {status}) — make sure the file is shared as \"Anyone with the link\""),
-                }));
-            }
-            return Err(FetchFailure::Refused(format!(
-                "access denied (HTTP {status}) — check that the link is shared publicly"
-            )));
-        }
-
-        if !(200..300).contains(&status) {
-            return Err(FetchFailure::Refused(format!(
-                "the link returned HTTP {status} instead of a video file"
-            )));
-        }
-
-        // 200 or 206.
-        if want_range_from.is_some() && status == 200 {
-            // Server ignored Range (or If-Range didn't match because the file changed!).
-            // Never append to existing partial: truncate to 0 and write from byte 0.
-            let _ = fs::OpenOptions::new().write(true).open(&paths.part).and_then(|f| f.set_len(0));
-            reset_partial_keep_file(paths);
-        } else if want_range_from.is_some() && status == 206 {
-            // Validate Content-Range strictly: must start at exactly local_len.
-            let cr = resp.header("content-range").and_then(parse_content_range);
-            match cr {
-                Some(range) if range.start == local_len => {
-                    if let Some(total) = range.total {
-                        if local_len > total || range.end >= total {
-                            // Malformed range (end beyond total) — distrust it and start over.
-                            reset_partial(paths);
-                            resume_meta = None;
-                            continue;
-                        }
-                    }
-                }
-                _ => {
-                    // Bad Content-Range — restart from scratch rather than splicing mismatched bytes.
-                    drop(resp);
-                    reset_partial(paths);
-                    resume_meta = None;
-                    continue;
-                }
-            }
-        }
-
-        // Capture filename from Content-Disposition (RFC 6266).
-        let cd_filename = resp
-            .header("content-disposition")
-            .and_then(parse_content_disposition_filename);
-
-        let content_type = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
-
-        // Sniff first bytes without losing them for video/audio/octet-stream.
-        let expected_total = if status == 206 {
-            resp.header("content-range")
-                .and_then(parse_content_range)
-                .and_then(|r| r.total)
-        } else {
-            content_length(&resp)
-        };
-
-        let head_sniff = peek_limited(resp, 64 * 1024);
-
-        let is_html = content_type.contains("text/html")
-            || content_type.contains("application/xhtml")
-            || content_type.contains("application/json")
-            || content_type.contains("application/xml")
-            || looks_like_html_bytes(&head_sniff);
-
-        if is_html {
-            // Never write HTML into `.part`! Read up to 2MB of the page for parsing.
-            let full_page = read_all_limited(resp, head_sniff, 2 * 1024 * 1024);
-            if looks_like_drive_or_error_page(&full_page, &ctx.url) || ctx.html_rounds < MAX_HTML_ROUNDS {
-                ctx.html_rounds += 1;
-                if ctx.html_rounds > MAX_HTML_ROUNDS {
-                    return Err(FetchFailure::Refused(
-                        "the link kept returning web pages instead of a downloadable video file".into(),
-                    ));
-                }
-                // Only treat HTML as an interstitial on non-final rounds, and only when not already committed.
-                match classify_html_page(&full_page, &current_url) {
-                    PageKind::DownloadForm { action, fields, title } => {
-                        ctx.server_name = ctx.server_name.take().or(cd_filename.clone());
-                        if ctx.remote_title.is_none() {
-                            ctx.remote_title = title.clone().or_else(|| remote_title(&full_page));
-                        }
-                        let next = build_form_url(&action, &fields, &current_url)?;
-                        let next_host = Url::parse(&next).map(|u| u.host).unwrap_or_default();
-                        let cur_host = current_url.host.clone();
-                        ctx.referer = Some(ctx.url.clone());
-                        ctx.jars = ctx.jars; // cookies retained across hosts (scoped by domain)
-                        ctx.url = next;
-                        ctx.redirects_this_round = 0;
-                        if !next_host.eq_ignore_ascii_case(&cur_host) {
-                            // Cross-host hop from drive.google.com -> drive.usercontent.google.com is normal;
-                            // make sure the form carries id & confirm or export=download so it stays original.
-                        }
-                        continue;
-                    }
-                    PageKind::ConfirmLink { url, title } => {
-                        ctx.server_name = ctx.server_name.take().or(cd_filename.clone());
-                        if ctx.remote_title.is_none() {
-                            ctx.remote_title = title.or_else(|| remote_title(&full_page));
-                        }
-                        ctx.referer = Some(ctx.url.clone());
-                        ctx.url = url;
-                        ctx.redirects_this_round = 0;
-                        continue;
-                    }
-                    PageKind::EmbeddedUrl { url, title } => {
-                        // Embedded URLs from an HTML page are sometimes a 360p preview URL. Only follow ones
-                        // that are explicit download endpoints (export=download or /download), never /preview.
-                        let lower_u = url.to_ascii_lowercase();
-                        if lower_u.contains("/preview") || lower_u.contains("export=view") {
-                            return Err(FetchFailure::Refused(
-                                "this link leads to a preview page rather than the original video file — share the Drive file link (…/file/d/…) directly"
-                                    .into(),
-                            ));
-                        }
-                        if lower_u.contains("export=download") || lower_u.contains("/download") {
-                            ctx.server_name = ctx.server_name.take().or(cd_filename.clone());
-                            if ctx.remote_title.is_none() {
-                                ctx.remote_title = title.or_else(|| remote_title(&full_page));
-                            }
-                            ctx.referer = Some(ctx.url.clone());
-                            ctx.url = url;
-                            ctx.redirects_this_round = 0;
-                            continue;
-                        }
-                        return Err(FetchFailure::Refused(
-                            "couldn't find an original-file download link on that page — use the file's direct share link"
-                                .into(),
-                        ));
-                    }
-                    PageKind::FolderListing => {
-                        reset_partial(paths);
-                        return Err(FetchFailure::Refused(
-                            "that's a Google Drive folder link, not a video — open a single video in Drive and use its Share link"
-                                .into(),
-                        ));
-                    }
-                    PageKind::QuotaOrAbuse(msg) => {
-                        reset_partial(paths);
-                        return Err(FetchFailure::Refused(format!(
-                            "Google Drive didn't serve the file: {msg} (if it's the download quota, try again later or use a file you own)"
-                        )));
-                    }
-                    PageKind::Permission(msg) => {
-                        reset_partial(paths);
-                        return Err(FetchFailure::Refused(format!(
-                            "Google Drive won't give this file without permission: {msg} — set General access to \"Anyone with the link\" (Viewer)"
-                        )));
-                    }
-                    PageKind::UnknownHtml(msg) => {
-                        if ctx.committed_to_download {
-                            reset_partial(paths);
-                            return Err(FetchFailure::Refused(format!(
-                                "the download endpoint returned a web page instead of video bytes: {msg}"
-                            )));
-                        }
-                        reset_partial(paths);
-                        return Err(FetchFailure::Refused(format!(
-                            "that link returned a web page, not a video file ({msg}) — paste the direct link to the video file"
-                        )));
-                    }
-                }
-            }
-        }
-
-        // Non-HTML payload: stream to `.part` (append if 206 resume, overwrite if fresh).
-        if status == 206 && want_range_from.is_some() {
-            ctx.range_supported_seen = true;
-        }
-
-        let existing_prefix: u64 = if status == 206 && want_range_from.is_some() {
-            local_len
-        } else {
-            0
-        };
-        if existing_prefix == 0 {
-            let f = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&paths.part)?;
-            f.set_len(0)?;
-        }
-
-        let etag = strong_etag(&resp);
-        let lm = last_modified(&resp);
-        let total_expected = expected_total;
-
-        // Combine sniffed bytes + remaining reader.
-        let mut body = std::io::Cursor::new(head_sniff).chain(take_boxed(resp));
-
-        stream_to_part(
-            &mut body,
-            paths,
-            existing_prefix,
-            total_expected,
+    let mut cookies = CookieJar::default();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let outcome = attempt_once(
+            url,
+            drive.as_ref(),
+            &start_url,
+            start_referer.as_deref(),
+            &paths,
             cancel,
             progress,
-        )?;
-
-        // Save resume metadata (validators for If-Range + resolved file name).
-        let server_name = cd_filename.or(ctx.server_name.clone());
-        let meta_to_save = PartMeta {
-            url: ctx.url.clone(),
-            etag: etag.or_else(|| resume_meta.as_ref().and_then(|m| m.etag.clone())),
-            last_modified: lm.or_else(|| resume_meta.as_ref().and_then(|m| m.last_modified.clone())),
-            file_name: server_name.clone(),
-        };
-        save_part_meta(paths, &meta_to_save)?;
-
-        // Check that we wrote the exact expected byte count (Content-Range total for 206, Content-Length for 200).
-        let written = fs::metadata(&paths.part)?.len();
-        if let Some(exp_total) = total_expected {
-            if written != exp_total {
-                return Err(FetchFailure::Http(HttpError {
-                    message: format!(
-                        "connection closed after {written} of {exp_total} bytes (incomplete download)"
-                    ),
-                    retryable: true,
-                }));
-            }
-        } else if let Some(cl) = expected_total_for_stream(&written, &meta_to_save) {
-            if written != cl {
-                return Err(FetchFailure::Http(HttpError {
-                    message: format!("downloaded {written} bytes, expected {cl}"),
-                    retryable: true,
-                }));
-            }
-        }
-
-        if written == 0 {
-            return Err(FetchFailure::Verify(VerifyError::Corrupt(
-                "the server sent an empty file (0 bytes)".into(),
-            )));
-        }
-
-        let final_candidate_name = server_name
-            .clone()
-            .or_else(|| file_name(&ctx.url))
-            .or_else(|| file_name(initial_url));
-
-        match finish_and_verify(
-            paths,
-            initial_url,
-            final_candidate_name,
-            ctx.remote_title.clone(),
-            written,
-            progress,
+            http,
             verify,
-        ) {
-            Ok(done) => return Ok(done),
-            Err(FetchFailure::Verify(v_err)) => match v_err {
-                VerifyError::NotVideo(msg) => {
-                    reset_partial(paths);
-                    return Err(FetchFailure::Refused(msg));
+            &mut cookies,
+        );
+        match outcome {
+            Ok(fetched) => return Ok(fetched),
+            Err(Stop::Cancelled) => return Err(FetchFailure::Cancelled),
+            Err(Stop::Permanent(message)) => return Err(FetchFailure::Failed(message)),
+            Err(Stop::Retry {
+                message,
+                retryable,
+                reset_partial,
+                retry_after,
+            }) => {
+                if reset_partial {
+                    reset_partial_file(&paths.part, &paths.meta, url)
+                        .map_err(FetchFailure::Failed)?;
                 }
-                VerifyError::Corrupt(why) => {
-                    // Bytes on disk don't decode as a full video. Either truncated silently by a proxy or
-                    // HTML written with wrong content-type. Never resume corrupt bytes blindly — wipe and retry
-                    // from byte 0 on the next attempt.
-                    reset_partial(paths);
-                    resume_meta = None;
-                    ctx.server_name = None;
-                    if attempt_no + 1 >= MAX_ATTEMPTS_PER_URL {
-                        return Err(FetchFailure::Verify(VerifyError::Corrupt(format!(
-                            "{why} (after re-downloading from byte 0)"
-                        ))));
-                    }
-                    return Err(FetchFailure::Http(HttpError {
-                        message: why,
-                        retryable: true,
-                    }));
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(FetchFailure::Cancelled);
                 }
-            },
-            Err(other) => return Err(other),
+                if !retryable || attempt == MAX_ATTEMPTS {
+                    let message = if retryable {
+                        format!("{message} (gave up after {MAX_ATTEMPTS} attempts)")
+                    } else {
+                        message
+                    };
+                    return Err(FetchFailure::Failed(message));
+                }
+                let backoff = retry_after
+                    .unwrap_or_else(|| {
+                        Duration::from_secs(1u64 << attempt.saturating_sub(1).min(3))
+                    })
+                    .min(Duration::from_secs(60));
+                #[cfg(test)]
+                let backoff = if retry_after.is_some() {
+                    backoff.min(Duration::from_millis(10))
+                } else {
+                    Duration::from_millis(20)
+                };
+                sleep_cancellable(backoff, cancel);
+            }
         }
     }
-}
-
-// Helpers to keep borrow checker happy around moving `resp` in branches while needing headers earlier.
-fn resp_ref_guard() -> HttpResponse {
-    HttpResponse::new(0, Vec::new(), std::io::empty())
-}
-
-fn headers_location_redirect(_resp: &HttpResponse, _loc: &str) -> String {
-    String::new()
-}
-
-fn handle_redirect<H: HttpGet, V: VerifyFile, P: Fn(u64, Option<u64>)>(
-    _status: u16,
-    mut ctx: AttemptContext,
-    paths: &StagePaths,
-    cancel: &AtomicBool,
-    progress: P,
-    http: &H,
-    verify: &V,
-    _local_len: u64,
-) -> Result<Fetched, FetchFailure> {
-    // Redirects are handled inline in the loop via `redirect_round` (see `fetch_for` loop below).
-    let _ = (&mut ctx, paths, cancel, &progress, http, verify);
-    Err(FetchFailure::Refused(
-        "internal redirect handler called out of line".into(),
+    Err(FetchFailure::Failed(
+        "the download could not be completed".to_owned(),
     ))
 }
 
-fn host_of(url: &str) -> String {
-    Url::parse(url).map(|u| u.host).unwrap_or_default()
-}
-
-fn looks_like_html_str(s: &str) -> bool {
-    let t = s.trim_start().to_ascii_lowercase();
-    t.starts_with("<!doctype html") || t.starts_with("<html")
-}
-
-fn looks_like_html_bytes(bytes: &[u8]) -> bool {
-    let s = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
-    looks_like_html_str(&s)
-}
-
-fn looks_like_drive_or_error_page(page: &[u8], _url: &str) -> bool {
-    !page.is_empty() && looks_like_html_bytes(page)
-}
-
-fn snippet(s: &str) -> String {
-    let cleaned = strip_tags(s);
-    let trimmed = cleaned.trim();
-    let mut out = String::new();
-    for ch in trimmed.chars().take(160) {
-        out.push(ch);
-    }
-    if out.is_empty() {
-        "no details".into()
-    } else {
-        out
-    }
-}
-
-fn peek_limited(mut resp: HttpResponse, limit: usize) -> Vec<u8> {
-    // NOTE: this consumes `resp` in the current signature — fixed by `drain_head` callers below.
-    let _ = &mut resp;
-    let mut out = Vec::with_capacity(limit.min(8192));
-    let mut buf = vec![0u8; limit.min(8192).max(1024)];
-    while out.len() < limit {
-        let want = (limit - out.len()).min(buf.len());
-        match resp.body.read(&mut buf[..want]) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-    }
-    out
-}
-
-fn drain_head(resp: HttpResponse, limit: usize) -> (Vec<u8>, Vec<(String, String)>) {
-    let hdrs = resp.headers.clone();
-    let head = peek_limited(resp, limit);
-    (head, hdrs)
-}
-
-fn read_all_limited(resp: HttpResponse, mut prefix: Vec<u8>, limit: usize) -> Vec<u8> {
-    // `prefix` here already holds the first bytes read by `peek_limited`, so continue from that point.
-    let mut body = resp.body;
-    let mut buf = vec![0u8; 16384];
-    while prefix.len() < limit {
-        let want = (limit - prefix.len()).min(buf.len());
-        match body.read(&mut buf[..want]) {
-            Ok(0) => break,
-            Ok(n) => prefix.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-    }
-    prefix
-}
-
-fn take_boxed(resp: HttpResponse) -> Box<dyn Read + Send> {
-    resp.body
-}
-
-fn expected_total_for_stream(_written: &u64, _meta: &PartMeta) -> Option<u64> {
-    // We only enforce Content-Length via `total_expected` above; resume metadata doesn't carry length.
-    None
-}
-
-fn reset_partial_keep_file(paths: &StagePaths) {
-    // File was already truncated to 0 by the caller; remove stale metadata so old validators aren't reused.
-    let _ = fs::remove_file(&paths.meta);
-}
-
-fn load_part_meta(paths: &StagePaths) -> Option<PartMeta> {
-    let raw = fs::read_to_string(&paths.meta).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn save_part_meta(paths: &StagePaths, meta: &PartMeta) -> io::Result<()> {
-    let json = serde_json::to_string(meta).unwrap_or_default();
-    let tmp = paths.meta.with_extension("json.tmp");
-    fs::write(&tmp, json)?;
-    fs::rename(tmp, &paths.meta)
-}
-
-fn stream_to_part<P: Fn(u64, Option<u64>)>(
-    reader: &mut dyn Read,
-    paths: &StagePaths,
-    existing_prefix: u64,
-    total_expected: Option<u64>,
-    cancel: &AtomicBool,
-    progress: &P,
-) -> Result<(), FetchFailure> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&paths.part)?;
-    if existing_prefix > 0 {
-        use std::io::Seek;
-        file.seek(io::SeekFrom::Start(existing_prefix))?;
-    } else {
-        file.set_len(0)?;
-        file.seek(io::SeekFrom::Start(0))?;
-    }
-
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut written = existing_prefix;
-    let mut last_progress = Instant::now();
-    progress(written, total_expected);
-
-    loop {
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) {
+    let total_ms = duration.as_millis() as u64;
+    let mut slept = 0u64;
+    while slept < total_ms {
         if cancel.load(Ordering::Relaxed) {
-            let _ = file.flush();
-            let _ = file.sync_data();
-            progress(written, total_expected);
-            return Err(FetchFailure::Cancelled);
+            return;
         }
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                // Flush what we did write so a later resume can continue from exact byte boundary.
-                let _ = file.flush();
-                let _ = file.sync_data();
-                if existing_prefix > 0 || written > 0 {
-                    // Save length so resume knows exact offset even if process died before meta write.
-                    let _ = file.set_len(written);
-                }
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(FetchFailure::Http(HttpError {
-                    message: format!("connection interrupted after {written} bytes: {e}"),
-                    retryable: true,
-                }));
-            }
-        };
-        file.write_all(&buf[..n])?;
-        written += n as u64;
-        if last_progress.elapsed() >= Duration::from_millis(150) {
-            progress(written, total_expected);
-            last_progress = Instant::now();
-        }
+        let step = (total_ms - slept).min(200);
+        std::thread::sleep(Duration::from_millis(step));
+        slept += step;
     }
-    file.flush()?;
-    file.sync_data()?;
-    progress(written, total_expected);
-    Ok(())
 }
 
-fn finish_and_verify<V: VerifyFile, P: Fn(u64, Option<u64>)>(
+fn finish_verified(
     paths: &StagePaths,
-    initial_url: &str,
-    server_name: Option<String>,
-    remote_title: Option<String>,
-    bytes: u64,
-    progress: &P,
-    verify: &V,
-) -> Result<Fetched, FetchFailure> {
-    let candidate_name = target_file_name(initial_url, server_name.as_deref(), remote_title.as_deref());
-
-    // Move `.part` to `.verified` BEFORE deep verification so verification opens a stable path that no
-    // concurrent resume can append to.
-    if paths.verified.exists() {
-        let _ = fs::remove_file(&paths.verified);
-    }
-    fs::rename(&paths.part, &paths.verified)?;
-    let _ = fs::remove_file(&paths.meta);
-
-    match verify.verify(&paths.verified) {
-        Ok(()) => {
-            let meta = VerifiedMeta {
-                bytes,
-                file_name: candidate_name.clone(),
-            };
-            if let Ok(json) = serde_json::to_string(&meta) {
-                let tmp = paths.verified_meta.with_extension("vjson.tmp");
-                if fs::write(&tmp, json).is_ok() {
-                    let _ = fs::rename(&tmp, &paths.verified_meta);
-                }
-            }
-            progress(bytes, Some(bytes));
-            Ok(Fetched {
-                path: paths.verified.clone(),
-                file_name: candidate_name,
-                bytes,
-            })
-        }
-        Err(e) => {
-            // Leave nothing behind under `.part` and remove `.verified` so callers never mistake it for good.
-            let _ = fs::remove_file(&paths.verified);
-            let _ = fs::remove_file(&paths.verified_meta);
-            Err(FetchFailure::Verify(e))
-        }
-    }
-}
-
-fn user_agent() -> &'static str {
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 VidPilot/1.0"
-}
-
-// ---------------------------------------------------------------------------------------------
-// Clean public fetch loop (replaces placeholder redirect plumbing above)
-// ---------------------------------------------------------------------------------------------
-
-#[allow(dead_code)]
-fn _compile_asserts() {
-    let _ = fetch_for::<fn(&str, &[(String, String)]) -> Result<HttpResponse, HttpError>, fn(&Path) -> Result<(), VerifyError>, fn(u64, Option<u64>)>;
-}
-
-fn fetch_for<H: HttpGet, V: VerifyFile, P: Fn(u64, Option<u64>)>(
     url: &str,
-    staging_dir: &Path,
-    key: &str,
-    cancel: &AtomicBool,
-    progress: &P,
-    http: &H,
-    verify: &V,
+    remote_filename: Option<String>,
+    final_url: String,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Fetched, FetchFailure> {
-    fs::create_dir_all(staging_dir)?;
-    let paths = stage_paths(staging_dir, key);
-    let canonical = canonical_initial_url(url);
-
     if paths.verified.exists() {
-        let len = fs::metadata(&paths.verified).map(|m| m.len()).unwrap_or(0);
-        if len > 0 {
-            if let Ok(meta_raw) = fs::read_to_string(&paths.verified_meta) {
-                if let Ok(vm) = serde_json::from_str::<VerifiedMeta>(&meta_raw) {
-                    if vm.bytes == len && verify.verify(&paths.verified).is_ok() {
-                        let final_name = target_file_name(&canonical, Some(&vm.file_name), None);
-                        progress(len, Some(len));
-                        return Ok(Fetched {
-                            path: paths.verified.clone(),
-                            file_name: final_name,
-                            bytes: len,
-                        });
-                    }
-                }
-            }
-        }
-        let _ = fs::remove_file(&paths.verified);
-        let _ = fs::remove_file(&paths.verified_meta);
+        std::fs::remove_file(&paths.verified).map_err(|error| {
+            FetchFailure::Failed(format!("could not replace old staged file: {error}"))
+        })?;
     }
+    replace_file(&paths.part, &paths.verified).map_err(|error| {
+        FetchFailure::Failed(format!("could not stage the verified video: {error}"))
+    })?;
+    let bytes = part_len(&paths.verified);
+    let mark = VerifiedMark {
+        url: url.to_owned(),
+        bytes,
+        remote_filename: remote_filename.clone(),
+        final_url: final_url.clone(),
+    };
+    write_json_atomic(&paths.verified_meta, &mark).map_err(FetchFailure::Failed)?;
+    let _ = std::fs::remove_file(&paths.meta);
+    progress(bytes, bytes);
+    Ok(Fetched {
+        staged: paths.verified.clone(),
+        remote_filename,
+        final_url,
+        bytes,
+    })
+}
 
-    let mut last_err: Option<FetchFailure> = None;
-
-    for attempt in 0..MAX_ATTEMPTS_PER_URL {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FetchFailure::Cancelled);
+fn display_url(url: &str) -> String {
+    match url_info(url) {
+        Ok(info) => {
+            let origin = origin_of(url);
+            format!("{origin}{}", info.path)
         }
-        let outcome = run_download_session(&canonical, &paths, cancel, progress, http, verify);
-        match outcome {
-            Ok(done) => {
-                let _ = fs::remove_file(&paths.part);
-                let _ = fs::remove_file(&paths.meta);
-                return Ok(done);
-            }
-            Err(SessionError::Cancelled) => return Err(FetchFailure::Cancelled),
-            Err(SessionError::Fatal(f)) => return Err(f),
-            Err(SessionError::Retryable(f)) => {
-                last_err = Some(f);
-                if attempt + 1 < MAX_ATTEMPTS_PER_URL {
-                    if !wait_with_cancel(Duration::from_millis(400u64 << attempt.min(3)), cancel) {
-                        return Err(FetchFailure::Cancelled);
-                    }
-                    continue;
-                }
-            }
-            Err(SessionError::CorruptBytes(why)) => {
-                // Clean wipe and full redownload from byte 0 — never resume corrupt partial bytes.
-                reset_partial(&paths);
-                last_err = Some(FetchFailure::Verify(VerifyError::Corrupt(why)));
-                if attempt + 1 < MAX_ATTEMPTS_PER_URL {
-                    if !wait_with_cancel(Duration::from_millis(300), cancel) {
-                        return Err(FetchFailure::Cancelled);
-                    }
-                    continue;
-                }
-            }
-        }
-    }
-
-    match last_err {
-        Some(FetchFailure::Verify(VerifyError::Corrupt(why))) => Err(FetchFailure::Verify(
-            VerifyError::Corrupt(format!("{why} (download failed integrity check after re-downloading)"),
-        ))),
-        Some(other) => Err(other),
-        None => Err(FetchFailure::Refused("download failed without a response".into())),
+        Err(_) => url.split(['?', '#']).next().unwrap_or(url).to_owned(),
     }
 }
 
-enum SessionError {
-    Cancelled,
-    Fatal(FetchFailure),
-    Retryable(FetchFailure),
-    CorruptBytes(String),
+fn to_stop_failure(failure: FetchFailure) -> Stop {
+    match failure {
+        FetchFailure::Cancelled => Stop::Cancelled,
+        FetchFailure::Failed(message) => Stop::Permanent(message),
+    }
 }
 
-fn session_fatal(f: FetchFailure) -> SessionError {
-    SessionError::Fatal(f)
-}
-
-fn session_retryable_http(msg: String) -> SessionError {
-    SessionError::Retryable(FetchFailure::Http(HttpError {
-        message: msg,
-        retryable: true,
-    }))
-}
-
-fn run_download_session<H: HttpGet, V: VerifyFile, P: Fn(u64, Option<u64>)>(
-    initial_url: &str,
+#[allow(clippy::too_many_arguments)]
+fn attempt_once(
+    url: &str,
+    drive: Option<&DriveTarget>,
+    start_url: &str,
+    start_referer: Option<&str>,
     paths: &StagePaths,
     cancel: &AtomicBool,
-    progress: &P,
-    http: &H,
-    verify: &V,
-) -> Result<Fetched, SessionError> {
-    let mut url = initial_url.to_owned();
-    let mut jars = CookieJar::default();
-    let mut referer: Option<String> = None;
-    let mut html_rounds = 0usize;
-    let mut server_name: Option<String> = None;
-    let mut page_title: Option<String> = None;
-    let mut tried_without_resume = false;
+    progress: &mut dyn FnMut(u64, u64),
+    http: &HttpGet<'_>,
+    verify: &VerifyFn<'_>,
+    cookies: &mut CookieJar,
+) -> Result<Fetched, Stop> {
+    let mut meta = read_meta(&paths.meta, url);
+    let mut already = part_len(&paths.part);
+    let mut current = start_url.to_owned();
+    let mut referer = start_referer.map(str::to_owned);
+    let mut remote_filename = meta.remote_filename.clone();
+    let mut redirects = 0usize;
+    let mut page_hops = 0usize;
+    let mut steps = 0usize;
 
     loop {
+        steps += 1;
+        if steps > MAX_STEPS_PER_ATTEMPT {
+            return Err(Stop::transient(
+                "the download kept redirecting or restarting without making progress".to_owned(),
+                false,
+            ));
+        }
         if cancel.load(Ordering::Relaxed) {
-            return Err(SessionError::Cancelled);
+            return Err(Stop::Cancelled);
         }
 
-        let mut redirects = 0usize;
-        // Inner redirect-following loop for one logical request URL.
-        let resp = loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(SessionError::Cancelled);
+        let mut headers = vec![
+            ("User-Agent".to_owned(), CHROME_UA.to_owned()),
+            ("Accept-Encoding".to_owned(), "identity".to_owned()),
+            ("Accept".to_owned(), "*/*".to_owned()),
+        ];
+        if let Some(ref_by) = &referer {
+            headers.push(("Referer".to_owned(), ref_by.clone()));
+        }
+        if let Some(cookie) = cookies.header_for(&current) {
+            headers.push(("Cookie".to_owned(), cookie));
+        }
+        if already > 0 {
+            headers.push(("Range".to_owned(), format!("bytes={already}-")));
+            if let Some(validator) = meta.etag.clone().or_else(|| meta.last_modified.clone()) {
+                headers.push(("If-Range".to_owned(), validator));
             }
-            let parsed = Url::parse(&url).map_err(|e| session_fatal(FetchFailure::Refused(e)))?;
+        }
 
-            // Decide whether to send Range for an existing partial.
-            // Only resume if metadata matches a trusted validator (strong ETag or Last-Modified).
-            let mut local_len = fs::metadata(&paths.part).map(|m| m.len()).unwrap_or(0);
-            let meta = load_part_meta(paths);
-            let mut resume_from: Option<u64> = None;
-            let mut headers: Vec<(String, String)> = vec![
-                ("User-Agent".into(), user_agent().into()),
-                ("Accept".into(), "video/*,application/octet-stream,*/*;q=0.8".into()),
-                ("Accept-Encoding".into(), "identity".into()),
-            ];
-            if let Some(cookie) = jars.header_for(&parsed) {
-                headers.push(("Cookie".into(), cookie));
-            }
-            if let Some(r) = &referer {
-                headers.push(("Referer".into(), r.clone()));
-            }
+        let response = http(&current, &headers).map_err(Stop::from_http)?;
+        let status = response.status;
+        let effective_url = if response.url.is_empty() {
+            current.clone()
+        } else {
+            response.url.clone()
+        };
+        for cookie in response.all("set-cookie") {
+            cookies.store(cookie, &effective_url);
+        }
+        let ctype = response
+            .header("content-type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let location = response.header("location").map(str::to_owned);
+        let content_range = response.header("content-range").map(str::to_owned);
+        let content_length = response.header("content-length").map(str::to_owned);
+        let etag = response.header("etag").map(str::to_owned);
+        let last_modified = response.header("last-modified").map(str::to_owned);
+        let disposition = response.header("content-disposition").map(str::to_owned);
+        let retry_after_hdr = response.header("retry-after").map(str::to_owned);
+        let where_url = display_url(&current);
 
-            if local_len > 0 && tried_without_resume {
-                // Previous resume failed or was rejected — force a clean full download this session.
-                reset_partial(paths);
-                local_len = 0;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            redirects += 1;
+            if redirects > MAX_REDIRECTS {
+                return Err(Stop::permanent(
+                    "too many redirects without reaching the file".to_owned(),
+                ));
             }
-
-            if local_len > 0 {
-                if let Some(m) = &meta {
-                    let validator = m.etag.clone().or_else(|| m.last_modified.clone());
-                    if let Some(v) = validator {
-                        headers.push(("Range".into(), format!("bytes={local_len}-")));
-                        headers.push(("If-Range".into(), v));
-                        resume_from = Some(local_len);
-                    } else {
-                        // No validator — can't safely append to old bytes.
-                        reset_partial(paths);
-                        local_len = 0;
-                    }
+            let Some(location) = location else {
+                return Err(Stop::permanent(format!(
+                    "the server redirected from {where_url} without a Location header"
+                )));
+            };
+            let next = join_url(&effective_url, &location).map_err(Stop::permanent)?;
+            let next_info = url_info(&next).map_err(Stop::permanent)?;
+            let cur_https = url_info(&effective_url)
+                .map(|info| info.scheme == "https")
+                .unwrap_or(false);
+            if cur_https && next_info.scheme == "http" {
+                return Err(Stop::permanent(
+                    "refused an insecure redirect from HTTPS down to HTTP".to_owned(),
+                ));
+            }
+            if is_signin_host(&next_info.host) {
+                let message = if drive.is_some() {
+                    SIGN_IN_MESSAGE.to_owned()
                 } else {
-                    // Partial file with no sidecar metadata (e.g. process killed between writes) — restart cleanly.
-                    reset_partial(paths);
-                    local_len = 0;
-                }
+                    "the download redirected to a sign-in page rather than a file".to_owned()
+                };
+                return Err(Stop::permanent(message));
             }
+            referer = Some(effective_url.clone());
+            current = next;
+            continue;
+        }
 
-            let request_headers = headers.clone();
-            let got = http
-                .get(&url, &request_headers)
-                .map_err(|e| {
-                    if e.retryable {
-                        SessionError::Retryable(FetchFailure::Http(e))
-                    } else {
-                        session_fatal(FetchFailure::Http(e))
-                    }
-                })?;
-            let status = got.status();
-
-            for sc in got.all("set-cookie") {
-                jars.store(&parsed, sc);
-            }
-
-            if (300..400).contains(&status) {
-                let loc = got
-                    .header("location")
-                    .ok_or_else(|| session_fatal(FetchFailure::Refused(format!("HTTP {status} redirect without a Location header"))))?;
-                let next_url = parsed
-                    .join(loc)
-                    .map_err(|e| session_fatal(FetchFailure::Refused(format!("bad redirect location: {e}"))))?;
-                if next_url.scheme != "https" && next_url.scheme != "http" {
-                    return Err(session_fatal(FetchFailure::Refused(
-                        "refusing redirect to a non-HTTP URL scheme".into(),
-                    )));
-                }
-                // Google Drive sometimes bounces through accounts.google.com for non-public files.
-                if next_url.host == "accounts.google.com" || next_url.path.contains("/signin") {
-                    return Err(session_fatal(FetchFailure::Refused(
-                        "this link leads to a Google sign-in page — set the file's General access to \"Anyone with the link\" (Viewer) so the original video can be downloaded"
-                            .into(),
-                    )));
-                }
-                referer = Some(url.clone());
-                url = next_url.to_string_without_fragment();
-                redirects += 1;
-                if redirects > MAX_REDIRECTS {
-                    return Err(session_fatal(FetchFailure::Refused(
-                        "too many redirects while resolving the download link".into(),
-                    )));
-                }
-                // Continue inner loop: partial file and resume headers recomputed (or reset if cross-host changed).
-                continue;
-            }
-
-            // Not a redirect — validate range semantics before exiting inner loop.
-            if status == 416 && resume_from.is_some() {
-                let total = content_range_total(&got);
-                drop(got);
-                match total {
-                    Some(t) if t == local_len && local_len > 0 => {
-                        // Local partial is already the complete file — verify it right now.
-                        let final_name = meta
-                            .as_ref()
-                            .and_then(|m| m.file_name.clone())
-                            .or_else(|| server_name.clone());
-                        match finish_and_verify(
+        if status == 416 {
+            let total = content_range.as_deref().and_then(total_from_416);
+            if already > 0 && total == Some(already) {
+                // What is already on disk is the whole file: prove it with
+                // the decoder, never with a blind 416 success.
+                match verify(&paths.part) {
+                    Ok(()) => {
+                        return finish_verified(
                             paths,
-                            initial_url,
-                            final_name,
-                            page_title.clone(),
-                            local_len,
+                            url,
+                            remote_filename,
+                            effective_url.clone(),
                             progress,
-                            verify,
-                        ) {
-                            Ok(done) => return Ok(done),
-                            Err(FetchFailure::Verify(VerifyError::Corrupt(why))) => {
-                                reset_partial(paths);
-                                if tried_without_resume {
-                                    return Err(SessionError::CorruptBytes(why));
-                                }
-                                tried_without_resume = true;
-                                break 'outer_retry;
-                            }
-                            Err(FetchFailure::Verify(VerifyError::NotVideo(msg))) => {
-                                reset_partial(paths);
-                                return Err(session_fatal(FetchFailure::Refused(msg)));
-                            }
-                            Err(other) => return Err(SessionError::Fatal(other)),
-                        }
+                        )
+                        .map_err(to_stop_failure);
                     }
-                    _ => {
-                        // Local partial is longer than remote object or 416 without total: restart from 0.
-                        reset_partial(paths);
-                        tried_without_resume = true;
-                        continue;
-                    }
-                }
-            }
-
-            if status == 206 {
-                if let Some(from) = resume_from {
-                    let cr = got.header("content-range").and_then(parse_content_range);
-                    let ok = cr.is_some_and(|r| r.start == from && r.end >= r.start && r.total.is_none_or(|t| r.end < t && from <= t));
-                    if !ok {
-                        drop(got);
-                        reset_partial(paths);
-                        tried_without_resume = true;
-                        continue;
-                    }
-                } else {
-                    // Server sent 206 even though we didn't ask for a Range (broken proxy) — never trust it as full file.
-                    drop(got);
-                    return Err(SessionError::Retryable(FetchFailure::Http(HttpError {
-                        message: "server sent an unsolicited partial content (206) response".into(),
-                        retryable: true,
-                    })));
-                }
-            } else if status == 200 && resume_from.is_some() {
-                // Server ignored Range (If-Range mismatch => file changed on server, or range unsupported).
-                // Truncate partial immediately — never append a fresh 200 body to old bytes.
-                reset_partial(paths);
-            }
-
-            // Only 200 (fresh) and 206 (validated resume) reach streaming below.
-            if status != 200 && status != 206 {
-                match status {
-                    401 | 403 => {
-                        let (body, hdrs) = drain_head(got, 256 * 1024);
-                        let is_html = hdrs.iter().any(|(k, v)| {
-                            k == "content-type" && v.to_ascii_lowercase().contains("html")
-                        }) || looks_like_html_bytes(&body);
-                        if is_html {
-                            return Err(match classify_html_page(&body, &parsed) {
-                                PageKind::QuotaOrAbuse(msg) => session_fatal(FetchFailure::Refused(format!(
-                                    "Google Drive didn't serve the file: {msg}"
-                                ))),
-                                PageKind::Permission(msg) => session_fatal(FetchFailure::Refused(format!(
-                                    "Google Drive won't give this file without permission: {msg} — set General access to \"Anyone with the link\" (Viewer)"
-                                ))),
-                                _ => session_fatal(FetchFailure::Refused(format!(
-                                    "access denied (HTTP {status}) — set the file's General access to \"Anyone with the link\" (Viewer)"
-                                ))),
+                    Err(why) => {
+                        reset_partial_file(&paths.part, &paths.meta, url)
+                            .map_err(Stop::permanent)?;
+                        if !why.redownloadable {
+                            return Err(Stop::Retry {
+                                message: format!(
+                                    "the downloaded file is not a video: {}",
+                                    why.message
+                                ),
+                                retryable: false,
+                                reset_partial: false,
+                                retry_after: None,
                             });
                         }
-                        return Err(session_fatal(FetchFailure::Refused(format!(
-                            "access denied (HTTP {status}) — check that the file is shared as \"Anyone with the link\""
-                        ))));
-                    }
-                    429 => {
-                        let (body, _) = drain_head(got, 32 * 1024);
-                        let msg = if body.is_empty() {
-                            "server asked us to slow down (HTTP 429 rate limit)".to_owned()
-                        } else {
-                            format!("rate limited (HTTP 429): {}", clean_page_message(&body, None))
-                        };
-                        return Err(session_retryable_http(msg));
-                    }
-                    500 | 502 | 503 | 504 => {
-                        let _ = drain_head(got, 16 * 1024);
-                        return Err(session_retryable_http(format!(
-                            "server error HTTP {status} while fetching the file"
-                        )));
-                    }
-                    404 | 410 => {
-                        return Err(session_fatal(FetchFailure::Refused(
-                            "this link no longer exists (HTTP 404) — check that the file wasn't deleted or moved"
-                                .into(),
-                        )));
-                    }
-                    400 => {
-                        let (body, hdrs) = drain_head(got, 64 * 1024);
-                        let html = hdrs.iter().any(|(k, v)| k == "content-type" && v.to_ascii_lowercase().contains("html"))
-                            || looks_like_html_bytes(&body);
-                        if html {
-                            return Err(session_fatal(FetchFailure::Refused(format!(
-                                "the server rejected the download request: {}",
-                                clean_page_message(&body, None)
-                            ))));
-                        }
-                        return Err(session_fatal(FetchFailure::Refused(
-                            "the server rejected the download request (HTTP 400) — check the link format".into(),
-                        )));
-                    }
-                    _ => {
-                        let (body, _) = drain_head(got, 32 * 1024);
-                        return Err(session_fatal(FetchFailure::Refused(format!(
-                            "unexpected response HTTP {status} from download server ({})".to_owned(),
-                            snippet(&String::from_utf8_lossy(&body))
-                        ))));
+                        return Err(Stop::transient(
+                            format!(
+                                "a partial file on disk failed its check ({}) - fetching fresh",
+                                why.message
+                            ),
+                            false,
+                        ));
                     }
                 }
             }
-
-            break 'req got;
-        };
-
-        let status = resp.status();
-        let cd_filename = resp
-            .header("content-disposition")
-            .and_then(parse_content_disposition_filename);
-        let content_type = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
-        let etag = strong_etag(&resp);
-        let lm = last_modified(&resp);
-        let total_expected = if status == 206 {
-            resp.header("content-range").and_then(parse_content_range).and_then(|r| r.total)
-        } else {
-            content_length(&resp)
-        };
-
-        // Peek first 64KB to detect HTML pages even when served as application/octet-stream.
-        let (sniff, peek_resp) = peek_keep(resp, 64 * 1024);
-        let is_html = content_type.contains("text/html")
-            || content_type.contains("application/xhtml")
-            || content_type.contains("application/json")
-            || content_type.contains("text/plain")
-            || looks_like_html_bytes(&sniff);
-
-        if is_html {
-            drop(peek_resp);
-            // Reconstruct full page bytes by re-requesting? No — `peek_keep` gave us a chain reader holding unread body.
-            unreachable!();
+            // Partial longer than the remote file, or server will not
+            // serve this range: start clean from byte zero.
+            reset_partial_file(&paths.part, &paths.meta, url).map_err(Stop::permanent)?;
+            meta = PartialMeta {
+                url: url.to_owned(),
+                ..PartialMeta::default()
+            };
+            already = 0;
+            continue;
         }
 
-        let _ = initial_url;
-        break;
+        if status != 200 && status != 206 {
+            if status == 408 || status == 429 || (500..=599).contains(&status) {
+                let mut retry_after = retry_after_hdr
+                    .as_deref()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                if status == 429 && retry_after.is_none() {
+                    retry_after = Some(Duration::from_secs(5));
+                }
+                return Err(Stop::Retry {
+                    message: format!("the server answered HTTP {status} for {where_url}"),
+                    retryable: true,
+                    reset_partial: false,
+                    retry_after,
+                });
+            }
+            if drive.is_some() && ctype.contains("html") {
+                let mut reader = BufReader::with_capacity(BUFFER_BYTES, response.body);
+                if let Ok(html) = read_html(&mut reader, cancel)
+                    && let Some(message) = drive_page_error(&html, &effective_url)
+                {
+                    return Err(Stop::permanent(message));
+                }
+            }
+            return Err(Stop::permanent(format!(
+                "the server answered HTTP {status} for {where_url} - the link may be private, expired or deleted"
+            )));
+        }
+
+        let mut reader = BufReader::with_capacity(BUFFER_BYTES, response.body);
+        let head = peek_head(&mut reader).map_err(|message| Stop::transient(message, false))?;
+        let is_html = ctype.contains("text/html")
+            || ctype.contains("application/xhtml")
+            || looks_like_html(&head);
+        if is_html {
+            let html = read_html(&mut reader, cancel)?;
+            if drive.is_none() {
+                let title = page_title(&html).unwrap_or_else(|| "web page".to_owned());
+                return Err(Stop::permanent(format!(
+                    "the link returned an HTML page ({title}) instead of a video file - use a direct video download link that does not need a browser"
+                )));
+            }
+            if let Some(message) = drive_page_error(&html, &effective_url) {
+                return Err(Stop::permanent(message));
+            }
+            if remote_filename.is_none()
+                && let Some(name) = extract_page_filename(&html)
+            {
+                remote_filename = Some(name);
+            }
+            match parse_drive_step(&html, &effective_url) {
+                DriveStep::Next(next_url) => {
+                    let next_info = url_info(&next_url).map_err(Stop::permanent)?;
+                    if next_info.scheme == "http"
+                        && url_info(&effective_url)
+                            .map(|info| info.scheme == "https")
+                            .unwrap_or(false)
+                    {
+                        return Err(Stop::permanent(
+                            "Google Drive pointed the download at an insecure HTTP address"
+                                .to_owned(),
+                        ));
+                    }
+                    if is_signin_host(&next_info.host) {
+                        return Err(Stop::permanent(SIGN_IN_MESSAGE.to_owned()));
+                    }
+                    page_hops += 1;
+                    if page_hops > MAX_PAGE_HOPS {
+                        return Err(Stop::permanent(
+                            "Google Drive kept showing download pages instead of the file - check the link's sharing settings"
+                                .to_owned(),
+                        ));
+                    }
+                    referer = Some(effective_url.clone());
+                    current = next_url;
+                    continue;
+                }
+                DriveStep::Fail(message) => return Err(Stop::permanent(message)),
+            }
+        }
+
+        if ctype.starts_with("text/") || ctype.contains("json") || ctype.contains("xml") {
+            return Err(Stop::permanent(format!(
+                "the link returned {ctype} rather than a video file"
+            )));
+        }
+        if head.is_empty() || content_length.as_deref() == Some("0") {
+            if content_length.as_deref() == Some("0") {
+                return Err(Stop::permanent(
+                    "the server returned an empty (zero-byte) file".to_owned(),
+                ));
+            }
+            return Err(Stop::transient(
+                "the connection closed before sending any file bytes".to_owned(),
+                false,
+            ));
+        }
+
+        if let Some(name) = disposition.as_deref().and_then(filename_from_disposition) {
+            remote_filename = Some(name);
+        }
+
+        let cr = content_range.as_deref().and_then(parse_content_range);
+        let length_header: Option<u64> = content_length
+            .as_deref()
+            .and_then(|value| value.trim().parse().ok());
+
+        let (write_offset, body_expected, total_expected) = if status == 206 {
+            let Some(span) = cr else {
+                return Err(Stop::transient(
+                    "the server answered 206 without a valid Content-Range".to_owned(),
+                    false,
+                ));
+            };
+            if span.start != already {
+                reset_partial_file(&paths.part, &paths.meta, url).map_err(Stop::permanent)?;
+                meta = PartialMeta {
+                    url: url.to_owned(),
+                    ..PartialMeta::default()
+                };
+                already = 0;
+                continue;
+            }
+            if let (Some(old), Some(new)) = (meta.total, span.total)
+                && old != new
+            {
+                reset_partial_file(&paths.part, &paths.meta, url).map_err(Stop::permanent)?;
+                meta = PartialMeta {
+                    url: url.to_owned(),
+                    ..PartialMeta::default()
+                };
+                already = 0;
+                continue;
+            }
+            let body = span.end - span.start + 1;
+            if length_header.is_some_and(|len| len != body) {
+                return Err(Stop::transient(
+                    "server gave conflicting Content-Length and Content-Range headers".to_owned(),
+                    false,
+                ));
+            }
+            (already, Some(body), span.total.or(meta.total))
+        } else {
+            // 200 to a Range ask means "here is the whole file": start at
+            // byte zero and truncate whatever partial we had.
+            (0, length_header, length_header.or(meta.total))
+        };
+
+        meta.total = total_expected;
+        meta.etag = etag.as_deref().and_then(strong_etag);
+        meta.last_modified = last_modified.or(meta.last_modified);
+        meta.remote_filename = remote_filename.clone();
+        write_json_atomic(&paths.meta, &meta).map_err(|message| Stop::Retry {
+            message,
+            retryable: false,
+            reset_partial: false,
+            retry_after: None,
+        })?;
+
+        return match stream_body(
+            &paths.part,
+            write_offset,
+            body_expected,
+            &mut reader,
+            cancel,
+            progress,
+        ) {
+            Ok(body_read) => {
+                let disk_len = write_offset + body_read;
+                let short = match body_expected {
+                    Some(expected) if body_read < expected => Some(format!(
+                        "response body arrived short ({body_read} of {expected} bytes)"
+                    )),
+                    _ => None,
+                };
+                if let Some(message) = short {
+                    return Err(Stop::Retry {
+                        message,
+                        retryable: true,
+                        reset_partial: false,
+                        retry_after: None,
+                    });
+                }
+                if let Some(total) = total_expected
+                    && disk_len != total
+                {
+                    if disk_len > total {
+                        return Err(Stop::transient(
+                            format!("received {disk_len} bytes where {total} were expected"),
+                            true,
+                        ));
+                    }
+                    return Err(Stop::transient(
+                        format!("received {disk_len} of {total} bytes"),
+                        false,
+                    ));
+                }
+                match verify(&paths.part) {
+                    Ok(()) => finish_verified(
+                        paths,
+                        url,
+                        remote_filename,
+                        effective_url.clone(),
+                        progress,
+                    )
+                    .map_err(to_stop_failure),
+                    Err(why) => {
+                        reset_partial_file(&paths.part, &paths.meta, url)
+                            .map_err(Stop::permanent)?;
+                        if !why.redownloadable {
+                            return Err(Stop::Retry {
+                                message: format!(
+                                    "the downloaded file is not a video: {}",
+                                    why.message
+                                ),
+                                retryable: false,
+                                reset_partial: false,
+                                retry_after: None,
+                            });
+                        }
+                        return Err(Stop::transient(
+                            format!(
+                                "the downloaded bytes failed the video check ({}) - fetching fresh",
+                                why.message
+                            ),
+                            false,
+                        ));
+                    }
+                }
+            }
+            Err(StreamError::Cancelled) => Err(Stop::Cancelled),
+            Err(StreamError::Write(message)) => Err(Stop::Retry {
+                message: format!("could not write {}: {message}", paths.part.display()),
+                retryable: false,
+                reset_partial: false,
+                retry_after: None,
+            }),
+            Err(StreamError::Read(message)) => Err(Stop::transient(message, false)),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("concat-source-fetch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
     }
 
-    #[allow(unreachable_code)]
-    Err(session_fatal(FetchFailure::Refused("internal session loop exited unexpectedly".into())))
-}
+    fn fake_mp4(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len.max(64)];
+        let box_size = (bytes.len() as u32).to_be_bytes();
+        bytes[0..4].copy_from_slice(&box_size);
+        bytes[4..8].copy_from_slice(b"ftyp");
+        bytes[8..12].copy_from_slice(b"isom");
+        let mut seed: u32 = 0x9e37_79b9;
+        for b in bytes.iter_mut().skip(32) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = (seed & 0xff) as u8;
+        }
+        bytes
+    }
 
-fn peek_keep(resp: HttpResponse, limit: usize) -> (Vec<u8>, HttpResponse) {
-    (Vec::new(), resp)
-}
+    fn verify_mp4_magic(path: &Path) -> Result<(), VerifyError> {
+        let len = part_len(path);
+        if len < 64 {
+            return Err(VerifyError::corrupt(
+                "file too small to be a clip".to_owned(),
+            ));
+        }
+        let mut head = [0u8; 8];
+        let read = std::fs::File::open(path)
+            .and_then(|mut f| f.read(&mut head))
+            .map_err(|e| VerifyError::corrupt(e.to_string()))?;
+        if read < 8 || head[4..8] != *b"ftyp" {
+            return Err(VerifyError::not_video(
+                "not a video container (no ftyp header)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 
-// Label placeholder used above (defined at module scope via macro is not valid; see real implementation below).
-'outer_retry: loop {}
+    fn test_agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .try_proxy_from_env(false)
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(10))
+            .build()
+    }
+
+    fn test_http(url: &str, headers: &[(String, String)]) -> Result<HttpResponse, HttpError> {
+        let mut req = test_agent().get(url);
+        for (name, value) in headers {
+            req = req.set(name.as_str(), value.as_str());
+        }
+        match req.call() {
+            Ok(response) => Ok(HttpResponse::from_ureq(response)),
+            Err(ureq::Error::Status(_, response)) => Ok(HttpResponse::from_ureq(response)),
+            Err(error) => Err(HttpError {
+                message: error.to_string(),
+                retryable: error.kind() != ureq::ErrorKind::InvalidUrl,
+            }),
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        reason: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        send_body: bool,
+    }
+
+    impl Reply {
+        fn ok(body: Vec<u8>, ctype: &str) -> Self {
+            Self {
+                status: 200,
+                reason: "OK",
+                headers: vec![("Content-Type".to_owned(), ctype.to_owned())],
+                body,
+                send_body: true,
+            }
+        }
+    }
+
+    /// Serves exactly `max` connections and then drops its listener, so
+    /// any unexpected extra network fetch fails with connection refused.
+    fn spawn_server<F>(max: usize, handler: F) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(usize, &str) -> Reply + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let handle = std::thread::spawn(move || {
+            for index in 0..max {
+                let Some(Ok(mut stream)) = listener.incoming().next() else {
+                    break;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            if find_ci_from(&raw, b"\r\n\r\n", 0).is_some() || raw.len() > 32_768 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).into_owned();
+                let reply = handler(index, &request);
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    reply.status,
+                    reply.reason,
+                    reply.body.len()
+                );
+                for (k, v) in &reply.headers {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        continue;
+                    }
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                if reply.send_body {
+                    let _ = stream.write_all(&reply.body);
+                }
+                let _ = stream.flush();
+            }
+        });
+        (origin, handle)
+    }
+
+    fn request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    #[test]
+    fn urls_are_checked_before_fetching() {
+        assert!(validate_source_url("https://example.com/a.mp4").is_ok());
+        assert!(
+            validate_source_url(
+                "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view?usp=sharing"
+            )
+            .is_ok()
+        );
+        assert!(validate_source_url("ftp://example.com/a.mp4").is_err());
+        assert!(
+            validate_source_url("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrSt")
+                .is_err()
+        );
+        assert!(
+            validate_source_url("https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKl/edit")
+                .is_err()
+        );
+        assert!(validate_source_url("https://drive.google.com/open").is_err());
+
+        let drive = drive_target(
+            "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view?usp=sharing&resourcekey=0-xyz",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(drive.id, "1AbCdEfGhIjKlMnOpQrSt");
+        assert_eq!(
+            drive.canonical_url(),
+            "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrSt&resourcekey=0-xyz"
+        );
+        assert!(
+            drive_target("https://example.com/file/d/1AbCdEfGhIjKl/view")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn names_and_staging_keys_are_clean_and_meaningful() {
+        assert_eq!(
+            extension_of("https://example.com/a/b/clip.MOV?x=1"),
+            Some("mov".to_owned())
+        );
+        assert_eq!(extension_of("https://example.com/uc?export=download"), None);
+        assert_eq!(
+            file_name(
+                "The funniest moment!",
+                "a1b2c3d4e5f6",
+                "https://example.com/one.mp4"
+            ),
+            "The-funniest-moment-a1b2c3d4e5f6.mp4"
+        );
+        assert_eq!(
+            target_file_name(
+                "Drive 1AbCdE",
+                "id1",
+                "https://drive.google.com/file/d/1AbCdEfGhIjK/view",
+                Some("Big Buck Bunny.mp4"),
+                "https://drive.usercontent.google.com/download"
+            ),
+            "Big-Buck-Bunny-id1.mp4"
+        );
+        assert_eq!(
+            target_file_name(
+                "My name",
+                "id1",
+                "https://example.com/a",
+                Some("remote-title.webm"),
+                "https://example.com/a"
+            ),
+            "My-name-id1.webm"
+        );
+        let drive_url = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view";
+        assert_eq!(derived_name(drive_url), "Drive 1AbCdE");
+        assert!(is_auto_name("view", drive_url));
+        assert!(is_auto_name("Drive 1AbCdE", drive_url));
+        assert!(!is_auto_name("My explicit clip", drive_url));
+        assert_eq!(
+            remote_title("Big Buck Bunny.mp4"),
+            Some("Big Buck Bunny".to_owned())
+        );
+        assert_eq!(remote_title("..."), None);
+
+        let k1 = staging_key("abc/id", "https://a.example/x");
+        let k2 = staging_key("abc/id", "https://a.example/y");
+        assert_ne!(k1, k2, "different URLs never share a partial file");
+        assert!(!k1.contains('/') && !k1.contains('.'));
+    }
+
+    #[test]
+    fn disposition_and_drive_markup_parsers_extract_exact_fields() {
+        assert_eq!(
+            filename_from_disposition("attachment; filename=\"Big Buck Bunny.mp4\""),
+            Some("Big Buck Bunny.mp4".to_owned())
+        );
+        assert_eq!(
+            filename_from_disposition("attachment; filename*=UTF-8''%E4%BD%A0%E5%A5%BD.mp4"),
+            Some("你好.mp4".to_owned())
+        );
+        assert_eq!(
+            filename_from_disposition("attachment; filename=\"../../evil.mp4\""),
+            Some("evil.mp4".to_owned())
+        );
+
+        let html = r#"<html><head><title>Big Buck Bunny.mp4 - Google Drive</title></head>
+            <body><form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+            <input type="hidden" name="id" value="abc123xyz99">
+            <input type="hidden" name="export" value="download">
+            <input type="hidden" name="confirm" value="t">
+            <input type="hidden" name="uuid" value="fresh-uuid-42">
+            <input type="submit" value="Download anyway">
+            </form></body></html>"#;
+        assert_eq!(
+            extract_page_filename(html),
+            Some("Big Buck Bunny.mp4".to_owned())
+        );
+        match parse_drive_step(
+            html,
+            "https://drive.google.com/uc?export=download&id=abc123xyz99",
+        ) {
+            DriveStep::Next(url) => {
+                assert!(url.starts_with("https://drive.usercontent.google.com/download?"));
+                assert!(url.contains("uuid=fresh-uuid-42"));
+                assert!(url.contains("confirm=t"));
+                assert!(url.contains("id=abc123xyz99"));
+                assert!(
+                    !url.contains("submit"),
+                    "submit buttons never go in the GET: {url}"
+                );
+            }
+            DriveStep::Fail(m) => panic!("expected a form step: {m}"),
+        }
+
+        let legacy = r#"<a id="uc-download-link" href="/uc?export=download&amp;confirm=abcd&amp;id=xyz">Download</a>"#;
+        match parse_drive_step(legacy, "https://drive.google.com/uc?export=download&id=xyz") {
+            DriveStep::Next(url) => {
+                assert_eq!(
+                    url,
+                    "https://drive.google.com/uc?export=download&confirm=abcd&id=xyz"
+                );
+            }
+            DriveStep::Fail(m) => panic!("expected legacy link: {m}"),
+        }
+
+        let json_plain = r#"<script>{"downloadUrl":"https://drive.usercontent.google.com/download?id=abc\u0026export=download\u0026confirm=t"}</script>"#;
+        match parse_drive_step(json_plain, "https://drive.google.com/") {
+            DriveStep::Next(url) => {
+                assert_eq!(
+                    url,
+                    "https://drive.usercontent.google.com/download?id=abc&export=download&confirm=t"
+                );
+            }
+            DriveStep::Fail(m) => panic!("expected json downloadUrl: {m}"),
+        }
+
+        let quota = r#"<html><head><title>Google Drive - Quota exceeded</title></head><body><div class="uc-error-caption">Sorry, you can't view or download this file at this time.</div><p class="uc-error-subcaption">Too many users have viewed or downloaded this file recently. Please try accessing the file again later.</p></body></html>"#;
+        let err = drive_page_error(quota, "https://drive.google.com/uc").expect("quota error");
+        assert!(err.contains("quota") && err.contains("Too many users"));
+        assert!(drive_page_error(html, "https://drive.google.com/uc").is_none());
+
+        assert!(looks_like_html(
+            b"  \n<!-- comment --><!DOCTYPE html><html>"
+        ));
+        assert!(!looks_like_html(
+            b"\x00\x00\x00\x20ftypisom\x00\x00\x00\x00"
+        ));
+    }
+
+    #[test]
+    fn cookie_jar_scopes_domain_path_and_secure() {
+        let mut jar = CookieJar::default();
+        jar.store(
+            "NID=secret; Domain=.google.com; Path=/",
+            "https://drive.google.com/uc",
+        );
+        jar.store("SID=hostonly; Path=/", "https://drive.google.com/");
+        jar.store("CONF=xyz; Path=/download", "https://drive.google.com/uc");
+        jar.store(
+            "SECURE=s; Secure; Domain=.google.com",
+            "https://drive.google.com/",
+        );
+
+        let h = jar
+            .header_for("https://drive.usercontent.google.com/download")
+            .unwrap_or_default();
+        assert!(h.contains("NID=secret"));
+        assert!(
+            !h.contains("SID=hostonly"),
+            "host-only cookie stays on its host"
+        );
+        assert!(
+            !h.contains("CONF=xyz"),
+            "host-only cookie not sent to usercontent host"
+        );
+        assert!(
+            jar.header_for("https://drive.google.com/download")
+                .unwrap_or_default()
+                .contains("CONF=xyz")
+        );
+
+        let other_path = jar
+            .header_for("https://drive.google.com/download/other")
+            .unwrap_or_default();
+        assert!(
+            other_path.contains("CONF=xyz"),
+            "Path=/download matches below"
+        );
+        let bad_boundary = jar
+            .header_for("https://drive.google.com/downloaded")
+            .unwrap_or_default();
+        assert!(
+            !bad_boundary.contains("CONF=xyz"),
+            "/download does not match /downloaded"
+        );
+
+        let insecure = jar
+            .header_for("http://drive.google.com/download")
+            .unwrap_or_default();
+        assert!(
+            !insecure.contains("SECURE=s"),
+            "Secure cookie never over plain HTTP"
+        );
+
+        jar.store("EVIL=1; Domain=evil.com", "https://drive.google.com/");
+        assert!(
+            !jar.header_for("https://evil.com/")
+                .unwrap_or_default()
+                .contains("EVIL=1")
+        );
+        assert!(
+            !jar.header_for("https://notgoogle.com/")
+                .unwrap_or_default()
+                .contains("NID")
+        );
+    }
+
+    #[test]
+    fn ureq_into_reader_never_panics_on_a_short_small_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = listener.incoming().next() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n<html>short",
+                );
+                let _ = s.flush();
+            }
+        });
+        let raw_resp = test_agent()
+            .get(&format!("http://127.0.0.1:{port}/"))
+            .call()
+            .unwrap();
+        let mut wrapped = HttpResponse::from_ureq(raw_resp);
+        let mut out = Vec::new();
+        let result = wrapped.body.read_to_end(&mut out);
+        assert!(
+            result.is_err() || out.len() < 5000,
+            "never invents bytes or panics"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn non_drive_html_and_json_are_never_written_to_part() {
+        let (origin, server) = spawn_server(1, |_, _| {
+            Reply::ok(
+                b"<html><head><title>Sign in to my site</title></head><body>login</body></html>"
+                    .to_vec(),
+                "text/html; charset=utf-8",
+            )
+        });
+        let dir = scratch("html-reject");
+        let url = format!("{origin}/clip.mp4");
+        let result = fetch(
+            &url,
+            &dir,
+            "src1",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        );
+        match result {
+            Err(FetchFailure::Failed(msg)) => assert!(msg.contains("HTML page"), "{msg}"),
+            other => panic!("HTML page must fail: {other:?}"),
+        }
+        let tag = staging_key("src1", &url);
+        assert_eq!(part_len(&dir.join(format!("{tag}.part"))), 0);
+        server.join().unwrap();
+
+        let (origin2, server2) = spawn_server(1, |_, _| {
+            Reply::ok(b"{\"error\":\"quota\"}".to_vec(), "application/json")
+        });
+        let url2 = format!("{origin2}/clip.mp4");
+        let result = fetch(
+            &url2,
+            &dir,
+            "src2",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        );
+        assert!(matches!(result, Err(FetchFailure::Failed(m)) if m.contains("application/json")));
+        server2.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_drive_redirects_follow_with_cookies_and_original_bytes() {
+        let body = fake_mp4(400_000);
+        let expected = body.clone();
+        let (origin, server) = spawn_server(3, move |index, request| {
+            if index == 0 {
+                assert!(request.starts_with("GET /start"));
+                Reply {
+                    status: 302,
+                    reason: "Found",
+                    headers: vec![
+                        ("Location".to_owned(), "/hop".to_owned()),
+                        ("Set-Cookie".to_owned(), "token=abc123; Path=/".to_owned()),
+                    ],
+                    body: Vec::new(),
+                    send_body: false,
+                }
+            } else if index == 1 {
+                assert!(
+                    request_header(request, "Cookie").is_some_and(|c| c.contains("token=abc123"))
+                );
+                Reply {
+                    status: 302,
+                    reason: "Found",
+                    headers: vec![("Location".to_owned(), "/files/final.mp4".to_owned())],
+                    body: Vec::new(),
+                    send_body: false,
+                }
+            } else {
+                assert!(request.starts_with("GET /files/final.mp4"));
+                assert_eq!(request_header(request, "Accept-Encoding"), Some("identity"));
+                Reply::ok(expected.clone(), "video/mp4")
+            }
+        });
+        let dir = scratch("redirect");
+        let fetched = fetch(
+            &format!("{origin}/start"),
+            &dir,
+            "clip",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        )
+        .expect("redirect chain reaches original bytes");
+        assert_eq!(std::fs::read(&fetched.staged).unwrap(), body);
+        assert_eq!(fetched.bytes, body.len() as u64);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_form_flow_downloads_original_bytes_and_caches_without_network() {
+        let body = fake_mp4(3 * 1024 * 1024 + 777);
+        let expected2 = body.clone();
+        let drive = DriveTarget {
+            id: "0ByeS4oOUV49Zzh4".to_owned(),
+            resource_key: None,
+        };
+        let drive_id = drive.id.clone();
+        let (origin, server) = spawn_server(3, move |index, request| match index {
+            0 => {
+                assert!(request.starts_with("GET /uc?"));
+                Reply {
+                    status: 302,
+                    reason: "Found",
+                    headers: vec![
+                        ("Location".to_owned(), "/confirm-page?id=page".to_owned()),
+                        (
+                            "Set-Cookie".to_owned(),
+                            "drive_session=ok123; Path=/".to_owned(),
+                        ),
+                    ],
+                    body: Vec::new(),
+                    send_body: false,
+                }
+            }
+            1 => {
+                assert!(request.starts_with("GET /confirm-page"));
+                assert!(
+                    request_header(request, "Cookie")
+                        .is_some_and(|c| c.contains("drive_session=ok123"))
+                );
+                let page = format!(
+                    "<html><head><title>Big Buck Bunny.mp4 - Google Drive</title></head><body><form id=\"download-form\" action=\"/download-file\" method=\"get\"><input type=\"hidden\" name=\"id\" value=\"{drive_id}\"><input type=\"hidden\" name=\"export\" value=\"download\"><input type=\"hidden\" name=\"confirm\" value=\"t\"><input type=\"hidden\" name=\"uuid\" value=\"uuid-fresh-999\"><input type=\"submit\" value=\"Download\"></form></body></html>"
+                );
+                Reply::ok(page.into_bytes(), "text/html; charset=utf-8")
+            }
+            2 => {
+                assert!(request.starts_with("GET /download-file?"));
+                assert!(request.contains("uuid=uuid-fresh-999"));
+                assert!(request.contains("confirm=t"));
+                assert!(!request.contains("submit"));
+                assert!(
+                    request_header(request, "Referer").is_some_and(|r| r.contains("/confirm-page"))
+                );
+                Reply {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![
+                        ("Content-Type".to_owned(), "video/mp4".to_owned()),
+                        (
+                            "Content-Disposition".to_owned(),
+                            "attachment; filename=\"Big Buck Bunny.mp4\"".to_owned(),
+                        ),
+                    ],
+                    body: expected2.clone(),
+                    send_body: true,
+                }
+            }
+            _ => unreachable!(),
+        });
+        let dir = scratch("drive-flow");
+        let key = "drive-key";
+        let source_url = "https://drive.google.com/file/d/0ByeS4oOUV49Zzh4/view";
+        let start = format!("{origin}/uc?export=download&id={}", drive.id);
+        let fetched = fetch_for(
+            source_url,
+            Some(drive.clone()),
+            start.clone(),
+            Some(format!("{origin}/")),
+            &dir,
+            key,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        )
+        .expect("drive form flow succeeds");
+        assert_eq!(fetched.bytes, body.len() as u64);
+        assert_eq!(
+            fetched.remote_filename.as_deref(),
+            Some("Big Buck Bunny.mp4")
+        );
+        assert_eq!(std::fs::read(&fetched.staged).unwrap(), body);
+        server.join().unwrap();
+
+        // Second fetch answers from the verified receipt: listener is gone.
+        let again = fetch_for(
+            source_url,
+            Some(drive),
+            start,
+            None,
+            &dir,
+            key,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        )
+        .expect("cached verified copy");
+        assert_eq!(again.staged, fetched.staged);
+        assert_eq!(std::fs::read(&again.staged).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_quota_and_signin_fail_immediately() {
+        let quota_html = b"<html><head><title>Google Drive - Quota exceeded</title></head><body><div class=\"uc-error-caption\">Sorry</div><p class=\"uc-error-subcaption\">Too many users have viewed or downloaded this file recently.</p></body></html>".to_vec();
+        let (origin, server) =
+            spawn_server(1, move |_, _| Reply::ok(quota_html.clone(), "text/html"));
+        let drive = DriveTarget {
+            id: "quotafile1234".to_owned(),
+            resource_key: None,
+        };
+        let dir = scratch("quota");
+        let start = format!("{origin}/uc?export=download&id=quotafile1234");
+        let source_url = "https://drive.google.com/file/d/quotafile1234/view";
+        let result = fetch_for(
+            source_url,
+            Some(drive),
+            start,
+            None,
+            &dir,
+            "q",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        );
+        assert!(matches!(result, Err(FetchFailure::Failed(m)) if m.contains("quota")));
+        server.join().unwrap();
+        let tag = staging_key("q", source_url);
+        assert_eq!(part_len(&dir.join(format!("{tag}.part"))), 0);
+
+        let (origin2, server2) = spawn_server(1, |_, _| Reply {
+            status: 302,
+            reason: "Found",
+            headers: vec![(
+                "Location".to_owned(),
+                "https://accounts.google.com/v3/signin/identifier".to_owned(),
+            )],
+            body: Vec::new(),
+            send_body: false,
+        });
+        let drive2 = DriveTarget {
+            id: "privatefile123".to_owned(),
+            resource_key: None,
+        };
+        let start2 = format!("{origin2}/uc?export=download&id=privatefile123");
+        let result = fetch_for(
+            "https://drive.google.com/file/d/privatefile123/view",
+            Some(drive2),
+            start2,
+            None,
+            &dir,
+            "p",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        );
+        assert!(
+            matches!(result, Err(FetchFailure::Failed(m)) if m.contains("Anyone with the link"))
+        );
+        server2.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_body_is_resumed_in_the_same_call_from_partial_offset() {
+        let body = fake_mp4(120_000);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let expected_body = body.clone();
+        let handle = std::thread::spawn(move || {
+            let mut s = listener.incoming().next().unwrap().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                expected_body.len()
+            );
+            let _ = s.write_all(&expected_body[..30_000]);
+            let _ = s.flush();
+            drop(s);
+
+            let mut s2 = listener.incoming().next().unwrap().unwrap();
+            let mut buf2 = [0u8; 4096];
+            let n = s2.read(&mut buf2).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf2[..n]).into_owned();
+            assert_eq!(request_header(&req, "Range"), Some("bytes=30000-"));
+            let rest = &expected_body[30_000..];
+            let _ = write!(
+                s2,
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 30000-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                expected_body.len() - 1,
+                expected_body.len(),
+                rest.len()
+            );
+            let _ = s2.write_all(rest);
+            let _ = s2.flush();
+        });
+
+        let dir = scratch("short-body");
+        let url = format!("http://127.0.0.1:{port}/clip.mp4");
+        let fetched = fetch(
+            &url,
+            &dir,
+            "short",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        )
+        .expect("internal retry resumes the short body");
+        handle.join().unwrap();
+        assert_eq!(std::fs::read(&fetched.staged).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_download_resumes_on_next_press() {
+        let body = fake_mp4(900_000);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let expected_body = body.clone();
+        let handle = std::thread::spawn(move || {
+            let mut s = listener.incoming().next().unwrap().unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                expected_body.len()
+            );
+            let _ = s.write_all(&expected_body[..200_000]);
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(500));
+            for chunk in expected_body[200_000..].chunks(8192) {
+                if s.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+            drop(s);
+
+            let mut s2 = listener.incoming().next().unwrap().unwrap();
+            s2.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf2 = [0u8; 4096];
+            let n = s2.read(&mut buf2).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf2[..n]).into_owned();
+            let range = request_header(&req, "Range").expect("Range sent on resume");
+            let from: usize = range
+                .trim_start_matches("bytes=")
+                .trim_end_matches('-')
+                .parse()
+                .unwrap();
+            assert!(
+                from > 0 && from < expected_body.len(),
+                "partial offset {from}"
+            );
+            assert_eq!(request_header(&req, "If-Range"), Some("\"v1\""));
+            let rest = &expected_body[from..];
+            let _ = write!(
+                s2,
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                from,
+                expected_body.len() - 1,
+                expected_body.len(),
+                rest.len()
+            );
+            let _ = s2.write_all(rest);
+            let _ = s2.flush();
+        });
+
+        let dir = scratch("cancel-resume");
+        let url = format!("http://127.0.0.1:{port}/clip.mp4");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let c = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                c.store(true, Ordering::Relaxed);
+            })
+        };
+        let first = fetch(
+            &url,
+            &dir,
+            "c",
+            &cancel,
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        );
+        stopper.join().unwrap();
+        assert_eq!(first, Err(FetchFailure::Cancelled));
+        let tag = staging_key("c", &url);
+        let partial_size = part_len(&dir.join(format!("{tag}.part")));
+        assert!(
+            partial_size > 0 && partial_size < body.len() as u64,
+            "partial size {partial_size}"
+        );
+
+        let resumed = fetch(
+            &url,
+            &dir,
+            "c",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &test_http,
+            &verify_mp4_magic,
+        )
+        .expect("resume completes");
+        handle.join().unwrap();
+        assert_eq!(std::fs::read(&resumed.staged).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_200_to_range_truncates_and_status_416_checks_total() {
+        let body = fake_mp4(80_000);
+        let stale = vec![0xAAu8; 300_000];
+        let dir = scratch("truncate-200");
+        let url = format!("http://127.0.0.1:9/trunc-{}.mp4", std::process::id());
+        let tag = staging_key("t200", &url);
+        std::fs::write(dir.join(format!("{tag}.part")), &stale).unwrap();
+        write_json_atomic(
+            &dir.join(format!("{tag}.json")),
+            &PartialMeta {
+                url: url.clone(),
+                total: Some(stale.len() as u64),
+                ..PartialMeta::default()
+            },
+        )
+        .unwrap();
+        let expected = body.clone();
+        let http_url = url.clone();
+        let http = move |_u: &str, headers: &[(String, String)]| {
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "Range" && v.starts_with("bytes="))
+            );
+            let body = expected.clone();
+            Ok(HttpResponse {
+                status: 200,
+                url: http_url.clone(),
+                headers: vec![
+                    ("content-type".to_owned(), "video/mp4".to_owned()),
+                    ("content-length".to_owned(), body.len().to_string()),
+                ],
+                body: Box::new(std::io::Cursor::new(body)),
+            })
+        };
+        let fetched = fetch(
+            &url,
+            &dir,
+            "t200",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &http,
+            &verify_mp4_magic,
+        )
+        .expect("200 over partial overwrites cleanly");
+        assert_eq!(std::fs::read(&fetched.staged).unwrap(), body);
+
+        let dir2 = scratch("416");
+        let url2 = "http://127.0.0.1:9/partial.mp4".to_owned();
+        let tag2 = staging_key("t416", &url2);
+        std::fs::write(dir2.join(format!("{tag2}.part")), &body).unwrap();
+        write_json_atomic(
+            &dir2.join(format!("{tag2}.json")),
+            &PartialMeta {
+                url: url2.clone(),
+                total: Some(body.len() as u64),
+                ..PartialMeta::default()
+            },
+        )
+        .unwrap();
+        let never_http = |_u: &str, _h: &[(String, String)]| -> Result<HttpResponse, HttpError> {
+            panic!("no network request allowed for a complete partial with known total");
+        };
+        let done = fetch(
+            &url2,
+            &dir2,
+            "t416",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &never_http,
+            &verify_mp4_magic,
+        )
+        .expect("complete partial verified without network");
+        assert_eq!(std::fs::read(&done.staged).unwrap(), body);
+
+        let dir3 = scratch("416-wire");
+        std::fs::write(dir3.join(format!("{tag2}.part")), &body).unwrap();
+        write_json_atomic(
+            &dir3.join(format!("{tag2}.json")),
+            &PartialMeta {
+                url: url2.clone(),
+                total: None,
+                ..PartialMeta::default()
+            },
+        )
+        .unwrap();
+        let len = body.len();
+        let url_for_416 = url2.clone();
+        let http416 = move |_u: &str, _h: &[(String, String)]| {
+            Ok(HttpResponse {
+                status: 416,
+                url: url_for_416.clone(),
+                headers: vec![("content-range".to_owned(), format!("bytes */{len}"))],
+                body: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+            })
+        };
+        let done416 = fetch(
+            &url2,
+            &dir3,
+            "t416",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &http416,
+            &verify_mp4_magic,
+        )
+        .expect("416 with matching Content-Range total finishes");
+        assert_eq!(std::fs::read(&done416.staged).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn verify_failures_abort_or_redownload_by_kind() {
+        let body = fake_mp4(50_000);
+        let dir = scratch("verify-kind");
+        let url = "http://test.local/clip.mp4".to_owned();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let http_calls = Arc::clone(&calls);
+        let expected = body.clone();
+        let http_url = url.clone();
+        let http = move |_u: &str, _h: &[(String, String)]| {
+            http_calls.fetch_add(1, Ordering::SeqCst);
+            let b = expected.clone();
+            Ok(HttpResponse {
+                status: 200,
+                url: http_url.clone(),
+                headers: vec![("content-length".to_owned(), b.len().to_string())],
+                body: Box::new(std::io::Cursor::new(b)),
+            })
+        };
+        let not_video = |_p: &Path| {
+            Err(VerifyError::not_video(
+                "it is a picture, not a video".to_owned(),
+            ))
+        };
+        let r = fetch(
+            &url,
+            &dir,
+            "nv",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &http,
+            &not_video,
+        );
+        assert!(matches!(r, Err(FetchFailure::Failed(m)) if m.contains("picture")));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "non-video is never downloaded twice"
+        );
+        let tag = staging_key("nv", &url);
+        assert!(!dir.join(format!("{tag}.part")).exists());
+
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let http_calls2 = Arc::clone(&calls2);
+        let expected2 = body.clone();
+        let url_for_http = url.clone();
+        let http2 = move |_u: &str, headers: &[(String, String)]| {
+            let n = http_calls2.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                assert!(
+                    headers.iter().all(|(k, _)| k != "Range"),
+                    "fresh fetch after corrupt verify"
+                );
+            }
+            let b = expected2.clone();
+            Ok(HttpResponse {
+                status: 200,
+                url: url_for_http.clone(),
+                headers: vec![("content-length".to_owned(), b.len().to_string())],
+                body: Box::new(std::io::Cursor::new(b)),
+            })
+        };
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let vc = Arc::clone(&verify_calls);
+        let corrupt_once = move |_p: &Path| {
+            if vc.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(VerifyError::corrupt("moov atom missing".to_owned()))
+            } else {
+                Ok(())
+            }
+        };
+        let r2 = fetch(
+            &url,
+            &dir,
+            "c",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &http2,
+            &corrupt_once,
+        )
+        .expect("corrupt download refetched from byte zero and passes");
+        assert_eq!(calls2.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(r2.staged).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn https_to_http_downgrade_is_refused_without_following() {
+        let dir = scratch("downgrade");
+        let http = |u: &str, _h: &[(String, String)]| -> Result<HttpResponse, HttpError> {
+            if u.starts_with("https://") {
+                Ok(HttpResponse {
+                    status: 302,
+                    url: u.to_owned(),
+                    headers: vec![(
+                        "location".to_owned(),
+                        "http://example.com/steal.mp4".to_owned(),
+                    )],
+                    body: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+                })
+            } else {
+                panic!("plain HTTP downgrade URL must never be requested");
+            }
+        };
+        let result = fetch(
+            "https://example.com/start.mp4",
+            &dir,
+            "d",
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            &http,
+            &verify_mp4_magic,
+        );
+        assert!(matches!(result, Err(FetchFailure::Failed(m)) if m.contains("HTTP")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

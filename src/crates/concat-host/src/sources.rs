@@ -38,7 +38,7 @@ use std::sync::atomic::AtomicBool;
 use concat_core::Halt;
 use serde::{Deserialize, Serialize};
 
-use crate::channel::Channel;
+use crate::channel::{random_below, Channel};
 use crate::dirs::AppDirs;
 
 /// The pool's own file, in the channel's folder.
@@ -329,28 +329,6 @@ fn derived_name(url: &str) -> String {
         return last.to_owned();
     }
     path.split('/').next().unwrap_or(path).to_owned()
-}
-
-/// A number below `bound`, drawn from the module's own entropy and
-/// made uniform by rejection: no modulo bias, no fixed order, nothing
-/// two machines share. This is the whole of "truly random" the owner
-/// asked for, said plainly: the clock and the process and a counter,
-/// mixed well, thrown against the range until it lands inside it.
-fn random_below(bound: usize) -> usize {
-    if bound <= 1 {
-        return 0;
-    }
-    // The largest multiple of `bound` a draw can be: draws below it
-    // share out evenly over the choices; a draw at or above it is
-    // thrown away and drawn again, so no choice is a hair likelier
-    // than its neighbours.
-    let limit = usize::MAX - (usize::MAX % bound);
-    loop {
-        let draw = crate::channel::entropy() as usize;
-        if draw < limit {
-            return draw % bound;
-        }
-    }
 }
 
 /// The pool written whole, one motion - the pattern every small file of

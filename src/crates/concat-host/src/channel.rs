@@ -325,8 +325,9 @@ fn now() -> u64 {
 /// by Splitmix64. No dependency, no device, nothing shared between
 /// processes - and nothing *fixed*: two machines running this code at
 /// two moments draw two numbers with nothing in common, which is the
-/// property the channel ids and the clip picks both stand on. See
-/// [`crate::sources`] for the pick's own use of it.
+/// property the channel ids, the clip picks and the publish draws all
+/// stand on. See [`crate::sources`] and [`crate::publish`] for their
+/// own uses of it.
 pub fn entropy() -> u64 {
     /// The draws this process has made, so two in the same nanosecond
     /// still differ.
@@ -339,6 +340,26 @@ pub fn entropy() -> u64 {
     // The pid mixes the machine in, the counter the calls, and
     // Splitmix64 avalanches the three into unrecognisable bits.
     splitmix64(nanos ^ (u64::from(std::process::id()) << 32) ^ draw.rotate_left(17))
+}
+
+/// A draw below `bound`, uniformly: the largest multiple of `bound` a
+/// draw can be is the limit, and a draw at or above it is thrown away
+/// and drawn again, so no choice is a hair likelier than its
+/// neighbours. Public because the clips' pick in [`crate::sources`]
+/// and the publish pick in [`crate::publish`] both draw through it:
+/// both are picks a no-repeat record of the person's own stands on,
+/// and both stand on this one even share of the entropy.
+pub fn random_below(bound: usize) -> usize {
+    if bound <= 1 {
+        return 0;
+    }
+    let limit = usize::MAX - (usize::MAX % bound);
+    loop {
+        let draw = entropy() as usize;
+        if draw < limit {
+            return draw % bound;
+        }
+    }
 }
 
 /// A random id for a thing: `entropy` as twelve hex characters.

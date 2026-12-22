@@ -50,6 +50,7 @@ use crate::dirs::AppDirs;
 use crate::export::{self, ColorRange, ExportSpec, RateMode, VideoCodec};
 use crate::media;
 use crate::projects;
+use crate::publish;
 use crate::recipe::{AssetKind, Recipe, Scope};
 use crate::session::Session;
 
@@ -80,6 +81,12 @@ pub struct Made {
     pub project: projects::ProjectInfo,
     /// The written video, beside the project it came from.
     pub video: PathBuf,
+    /// The publish package this video goes out with - one of each of
+    /// the channel's variants, drawn when the project existed and kept
+    /// beside the video, in the project's own folder. The default
+    /// package, when the channel has no variants, titles the video with
+    /// the clip's own name. See `publish` for the whole of it.
+    pub package: publish::Package,
 }
 
 /// Why one press did not make a video. The words for these are the
@@ -654,6 +661,46 @@ pub fn generate(
     if let Err(said) = projects::remember(&dirs.config, &project) {
         log::warn!("automate: {} could not be remembered: {said}", project.name);
     }
+    // The publish package: one of each of the channel's variants,
+    // drawn here and kept beside the video, in the project's own
+    // folder, the moment the project exists - the video and its words
+    // travel together from the moment both exist. The draw is written
+    // down the same moment, on the clip's own rule: a press that
+    // fails before the project has not spent a variant either. A
+    // variants file that would not read draws the default - the clip's
+    // own name, nothing else - with its reason in the log: the video
+    // is made regardless, and the person's words are not worth more
+    // than their video.
+    let package = match publish::read(dirs, channel) {
+        Ok(held) => {
+            let last = match publish::read_drawn(dirs, channel) {
+                Ok(last) => last,
+                Err(said) => {
+                    log::warn!("publish: {said}; the draw starts over");
+                    publish::Drawn::default()
+                }
+            };
+            let (package, drawn) = publish::pick(dirs, channel, &held, last, &source.name);
+            if let Err(said) = publish::write_drawn(dirs, channel, &drawn) {
+                log::warn!(
+                    "publish: the draw could not be written down: {said}; the next pick may draw the same entry"
+                );
+            }
+            package
+        }
+        Err(said) => {
+            log::warn!(
+                "publish: {said}; the video goes out on the clip's own name"
+            );
+            publish::Package {
+                title: source.name.clone(),
+                ..publish::Package::default()
+            }
+        }
+    };
+    if let Err(said) = publish::save_package(Path::new(&project.path), &package) {
+        log::warn!("publish: the package could not be kept beside the video: {said}");
+    }
     let video = export_made(dirs, &project, cancel, &mut |frame, total| {
         progress(Step::Exporting { frame, total });
     })
@@ -673,6 +720,7 @@ pub fn generate(
         source,
         project,
         video,
+        package,
     })
 }
 

@@ -379,6 +379,7 @@ mod tests {
             source: "a clip".to_owned(),
             project: project_info(),
             video: "/segments/c1/a clip.mp4".to_owned(),
+            publish: concat_host::publish::Package::default(),
         });
         let done = book.status("j1").expect("still known");
         assert_eq!(done.state, JobState::Done);

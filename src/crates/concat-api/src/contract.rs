@@ -8,6 +8,7 @@
 //! it, so the reference cannot drift from the build it describes.
 
 use crate::message::EditorView;
+use concat_host::publish::Publish;
 use concat_host::recipe::Recipe;
 use concat_host::{ProjectInfo, media::MediaSummary, templates::TemplateInfo};
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -118,6 +119,9 @@ fn reply_schema(method: &str, generator: &mut SchemaGenerator) -> Option<Value> 
         "channel.sources" => of::<Vec<SourceInfo>>(generator),
         "channel.source.add" => of::<SourceInfo>(generator),
         "channel.recipe.get" | "channel.recipe.keep" => of::<Recipe>(generator),
+        "channel.publish.get" | "channel.publish.set" | "channel.publish.keep" => {
+            of::<Publish>(generator)
+        }
         "preview.frame" => json!({
             "description": "The file written when the request names an `output`; the picture itself when it does not.",
             "oneOf": [of::<Written>(generator), of::<Picture>(generator)]

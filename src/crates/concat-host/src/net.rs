@@ -154,6 +154,7 @@ impl std::fmt::Display for Failure {
 ///
 /// A status is an answer and is not retried; when both ways fail, the
 /// failure kept is the one that says more about why.
+#[allow(clippy::result_large_err)]
 pub fn get(
     url: &str,
     connect: Duration,
@@ -162,13 +163,32 @@ pub fn get(
     prepare: &dyn Fn(ureq::Request) -> ureq::Request,
 ) -> Result<ureq::Response, Box<Failure>> {
     through(url, &|route| {
-        prepare(agent(route, connect, read, trust).get(url)).call()
+        prepare(agent(route, connect, read, trust, DEFAULT_REDIRECTS).get(url)).call()
+    })
+}
+
+/// A GET that does **not** follow redirects itself: a 3xx answer comes back
+/// `Ok` with its `Location` and every `Set-Cookie` header, for callers (such
+/// as source downloads crossing Google Drive's hosts) that keep cookies
+/// scoped per domain and decide each redirect target themselves. Routing
+/// and TLS trust are exactly [`get`]'s.
+#[allow(clippy::result_large_err)]
+pub fn get_unfollowed(
+    url: &str,
+    connect: Duration,
+    read: Duration,
+    trust: Trust,
+    prepare: &dyn Fn(ureq::Request) -> ureq::Request,
+) -> Result<ureq::Response, Box<Failure>> {
+    through(url, &|route| {
+        prepare(agent(route, connect, read, trust, 0).get(url)).call()
     })
 }
 
 /// A POST of `body` as JSON to `url`, routed and retried as [`get`] is. A
 /// request sent twice, once through a proxy that dropped it and once
 /// directly, has to be one the server can take twice.
+#[allow(clippy::result_large_err)]
 pub fn post_json(
     url: &str,
     connect: Duration,
@@ -178,7 +198,7 @@ pub fn post_json(
     body: &str,
 ) -> Result<ureq::Response, Box<Failure>> {
     through(url, &|route| {
-        prepare(agent(route, connect, read, trust).post(url))
+        prepare(agent(route, connect, read, trust, DEFAULT_REDIRECTS).post(url))
             .set("Content-Type", "application/json")
             .send_string(body)
     })
@@ -217,8 +237,18 @@ fn through(
     }
 }
 
+/// How many redirects [`get`] and [`post_json`] follow (ureq's own
+/// default, stated once so `get_unfollowed`'s zero stands beside it).
+const DEFAULT_REDIRECTS: u32 = 5;
+
 /// An agent with these timeouts, through `route` when there is one.
-fn agent(route: Option<&Route>, connect: Duration, read: Duration, trust: Trust) -> ureq::Agent {
+fn agent(
+    route: Option<&Route>,
+    connect: Duration,
+    read: Duration,
+    trust: Trust,
+    redirects: u32,
+) -> ureq::Agent {
     let tls = match trust {
         Trust::System => tls(),
         Trust::Shipped => shipped_tls(),
@@ -226,6 +256,7 @@ fn agent(route: Option<&Route>, connect: Duration, read: Duration, trust: Trust)
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(connect)
         .timeout_read(read)
+        .redirects(redirects)
         .tls_config(Arc::clone(tls));
     if let Some(route) = route {
         builder = builder.proxy(route.proxy.clone());
@@ -426,6 +457,39 @@ mod tests {
         .expect_err("nothing answers");
         assert_eq!(failure.cause, Cause::Refused);
         assert_eq!(failure.proxy, None, "loopback never goes through a proxy");
+    }
+
+    #[test]
+    fn get_unfollowed_returns_the_redirect_with_its_headers() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/next\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let response = get_unfollowed(
+            &format!("http://127.0.0.1:{port}/start"),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Trust::System,
+            &|request| request.set("X-Test", "1"),
+        )
+        .expect("a 3xx is an answer when redirects are off");
+        assert_eq!(response.status(), 302);
+        assert!(
+            response
+                .header("Location")
+                .is_some_and(|to| to.ends_with("/next"))
+        );
+        assert_eq!(response.all("Set-Cookie").len(), 2);
     }
 
     #[test]

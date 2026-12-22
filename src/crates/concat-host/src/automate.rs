@@ -54,13 +54,11 @@ use crate::publish;
 use crate::recipe::{AssetKind, Recipe, Scope};
 use crate::session::Session;
 
-/// The rate a produced segment runs at when neither the clip nor the
-/// recipe says one: 30 a second, the rate the Shorts platforms
-/// themselves run at and the rate a default project of this app opens
-/// on. A clip that has a rate of its own and no frame imposed on it
-/// runs at its own, which is most of what "as the clip is" is; a
-/// recipe that imposes a frame says nothing about the rate, and the
-/// clip is re-timed to this one the way any clip is.
+/// The rate a produced segment runs at only when the clip itself says
+/// no rate (a still or a stream without one): 30 a second, the rate the
+/// Shorts platforms run at. A clip that has a rate always keeps it,
+/// whatever shape the recipe gives the canvas - re-timing 60 fps
+/// footage to 30 would throw half its motion away.
 const RATE: (u32, u32) = (30, 1);
 
 /// The frame a segment is made in when the clip carries no picture of
@@ -154,9 +152,9 @@ pub enum Step {
 /// under `name` and saved, with its path answered back for the caller
 /// to export or to open.
 ///
-/// The project is made at the recipe's own shape and rate, or at the
-/// clip's own when the recipe imposes none (a width or a height of
-/// zero - see the recipe's docs for the rule), with black behind - the
+/// The project is made at the recipe's shape (the clip's own when the
+/// recipe's width or height is zero - see the recipe's docs), at the
+/// clip's own frame rate and colour space, with black behind - the
 /// shape the recipe carries, because a channel's shape is the recipe's
 /// one fact that is not a choice. The clip is placed at the start of
 /// the timeline on the lane the app's own placing picks, and the
@@ -191,18 +189,14 @@ pub fn produce(
     } else {
         (recipe.width, recipe.height)
     };
-    // The clip's own rate when the recipe imposes no frame on it -
-    // "as the clip is" runs at the clip's own pace, and a 60fps clip
-    // stays one - and the app's own rate when it does, or when the
-    // clip has no rate to keep (a still, a stream that said none).
-    let (num, den) = if recipe.width == 0 || recipe.height == 0 {
-        media
-            .rate
-            .map(|rate| (rate.num(), rate.den()))
-            .unwrap_or(RATE)
-    } else {
-        RATE
-    };
+    // The clip's own rate always: "as the clip is" runs at the clip's
+    // own pace, and a recipe's canvas size says nothing about the
+    // rate. Only a clip with no rate to keep (a still, a stream that
+    // said none) gets the fallback.
+    let (num, den) = media
+        .rate
+        .map(|rate| (rate.num(), rate.den()))
+        .unwrap_or(RATE);
     let (num, den) = (i64::from(num), i64::from(den));
     let info = projects::create(location, name, width, height, num, den, [0, 0, 0, 255])?;
     let mut session = Session::open_info(&info)?;
@@ -236,7 +230,16 @@ fn produce_within(
     media: concat_doc::model::Media,
 ) {
     let length = media.length;
-    let span = length.unwrap_or(TickLen::ONE);
+    // The timeline takes the clip's own colour (HLG or PQ for HDR
+    // footage), so the export reads the picture in its real signal
+    // rather than treating an HDR source as SDR.
+    if let Some(sequence) = session.showing() {
+        let mut frame = session.frame();
+        frame.color = media.color.clone();
+        if let Err(said) = session.apply(&Command::SetTimelineVideo { sequence, frame }) {
+            log::warn!("automate: the timeline's colour was not set: {said}");
+        }
+    }
     // A moving background goes on the timeline *first* - the stack
     // draws the higher lane over the lower, and the first-placed clip
     // holds the lowest lane - so the subject lands above it whatever
@@ -246,6 +249,17 @@ fn produce_within(
     let Some(clip_item) = add_clip(session, media) else {
         return;
     };
+    // What is placed on the timeline is what texts, music and effects
+    // span: the item's own placed length in exact ticks, not the
+    // container's unrounded seconds (nor one tick when a length is
+    // missing).
+    let span = session
+        .document()
+        .items
+        .get(clip_item)
+        .map(|item| item.len)
+        .or(length)
+        .unwrap_or(TickLen::ONE);
     place_clip(session, clip_item, recipe);
     if let Some(background) = background {
         trim_background(session, background, span);
@@ -644,6 +658,15 @@ pub fn generate(
         Halt::Failed(why) => Fault::Fetch(why),
     })?;
     progress(Step::Making);
+    // The fetch may have learned the file's real name from its server
+    // (Google Drive names its file in the download itself, not the
+    // share link) and updated the pool: title the project and its
+    // publish words after the clip, not "Drive a1b2c3".
+    let id = source.id.clone();
+    let source = crate::sources::list(dirs, channel)
+        .ok()
+        .and_then(|pool| pool.into_iter().find(|held| held.id == id))
+        .unwrap_or(source);
     let folder = crate::channel::segments(dirs, channel);
     let location = folder.to_string_lossy().into_owned();
     let name = free_name(Path::new(&location), &source.name);
@@ -689,9 +712,7 @@ pub fn generate(
             package
         }
         Err(said) => {
-            log::warn!(
-                "publish: {said}; the video goes out on the clip's own name"
-            );
+            log::warn!("publish: {said}; the video goes out on the clip's own name");
             publish::Package {
                 title: source.name.clone(),
                 ..publish::Package::default()
@@ -725,9 +746,11 @@ pub fn generate(
 }
 
 /// The video of a made project, written beside its folder: the export
-/// the app itself runs, at the project's own frame and rate, H.264 at
-/// the export page's own constant - the shape every platform and every
-/// player takes, which is what a video made to be published is for.
+/// the app itself runs, at the project's own frame and native rate,
+/// encoded at a high-quality master setting chosen for the source
+/// (H.264 CRF 14 at medium for ordinary SDR, ten-bit HEVC or AV1 where
+/// the source is ten-bit or HDR and the machine writes it), and
+/// checked by `export::verify_output` before anyone publishes it.
 ///
 /// The export goes to a process of its own when one can serve it, the
 /// way the window's own exports do (see `export_apart`): a driver or
@@ -745,7 +768,8 @@ fn export_made(
     let session = Session::open_info(project).map_err(Halt::Failed)?;
     let document = session.document();
     let project_dir = PathBuf::from(session.path());
-    // The project's own frame and rate - the recipe's, which made it.
+    // The project's own frame and rate - the recipe's shape and the
+    // clip's own rate, which `produce` put there.
     let showing = session.showing();
     let (width, height, num, den) = showing
         .and_then(|sequence| document.sequences.get(sequence))
@@ -774,19 +798,32 @@ fn export_made(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(format!("{name}.mp4"));
+    let is_hdr = showing
+        .and_then(|sequence| document.sequences.get(sequence))
+        .is_some_and(|sequence| {
+            matches!(
+                sequence.frame.color,
+                concat_doc::model::ColorSpace::Hlg | concat_doc::model::ColorSpace::Pq
+            )
+        });
+    let bit_depth = export::timeline_source_bit_depth(&document, showing);
+    let profile = crate::quality::automatic(
+        is_hdr,
+        bit_depth,
+        VideoCodec::Hevc.ten_bit_encodable(),
+        VideoCodec::Av1.ten_bit_encodable(),
+    );
+    let codec = export::video_codec(profile.codec);
     let spec = ExportSpec {
         output: video.to_string_lossy().into_owned(),
-        // The export page's own constant, spelled here because it lives
-        // in the window and the automation is the engine's: the
-        // quality every export of this app opens on.
-        crf: 20,
-        preset: "veryfast".to_owned(),
-        codec: VideoCodec::H264,
-        ten_bit: false,
-        rate_mode: RateMode::Average,
+        crf: profile.crf,
+        preset: profile.preset.to_owned(),
+        codec,
+        ten_bit: profile.ten_bit,
+        rate_mode: RateMode::Vbr,
         bitrate_kbps: 0,
         color_range: ColorRange::Limited,
-        hdr: false,
+        hdr: profile.hdr && export::hdr_supported(codec),
     };
     // The worker first, as the window's own exports are: the same
     // order, its packages, its encoders, and a death in it costing
@@ -816,7 +853,8 @@ fn export_made(
             &mut |step: crate::export::Progress| progress(step.frame, step.total),
         );
         if let Some(result) = running {
-            return result.map(|_| video);
+            return result
+                .and_then(|_| verified_made(&video, width, height, num, den, spec.ten_bit));
         }
     }
     // Here in this process: the titles painted at the export's own
@@ -831,7 +869,26 @@ fn export_made(
     let written = export::run(&request, cancel, &mut |step: crate::export::Progress| {
         progress(step.frame, step.total)
     });
-    written.map(|_| video)
+    written.and_then(|_| verified_made(&video, width, height, num, den, spec.ten_bit))
+}
+
+/// Checks the file an export left at `video` really is the size, rate
+/// and depth asked for and decodes before it is handed to a publisher.
+fn verified_made(
+    video: &Path,
+    width: u32,
+    height: u32,
+    num: i64,
+    den: i64,
+    ten_bit: bool,
+) -> Result<PathBuf, Halt> {
+    export::verify_output(&video.to_string_lossy(), width, height, num, den, ten_bit).map_err(
+        |message| {
+            log::error!("automate: {message}");
+            Halt::Failed(message)
+        },
+    )?;
+    Ok(video.to_path_buf())
 }
 
 /// The name a made project takes in the channel's segments folder: the

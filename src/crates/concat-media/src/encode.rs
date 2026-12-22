@@ -295,6 +295,30 @@ impl VideoCodec {
         }
     }
 
+    /// Whether an export in this codec at **ten bits** would find an
+    /// encoder that opens on this machine.
+    ///
+    /// [`VideoCodec::ten_bit_available`] only asks whether a ten-bit
+    /// encoder is linked, which on a desktop is true wherever NVENC,
+    /// Quick Sync or AMF is built into FFmpeg - even in a machine with
+    /// no GPU that can encode HEVC Main10, where every linked ten-bit
+    /// encoder then refuses to open. This opens each linked ten-bit
+    /// encoder at ten-bit pixel format (the exact list
+    /// [`Encoder::open`] tries), once per process, and remembers the
+    /// answer. Call it off a window's thread; on a phone it is false
+    /// without opening anything because MediaCodec takes eight bits
+    /// only here.
+    pub fn ten_bit_encodable(self) -> bool {
+        let ask = || {
+            self.linked(true, true)
+                .any(|name| opens_ten_bits_here(self, name))
+        };
+        match VideoCodec::ALL.iter().position(|codec| *codec == self) {
+            Some(slot) => *TEN_BIT_ENCODABLE[slot].get_or_init(ask),
+            None => ask(),
+        }
+    }
+
     /// [`VideoCodec::encodable`] without opening an encoder or waiting on
     /// one being opened: the answer where it is known, or needs nothing
     /// opened to be known, and None while a probe has yet to find out.
@@ -782,6 +806,59 @@ fn leads_with_hardware(
 
 /// Whether `encoder_name` opens for an eight-bit 720p30 file of `codec`:
 /// the question a phone's chip answers only by being asked.
+static TEN_BIT_ENCODABLE: [OnceLock<bool>; VideoCodec::ALL.len()] =
+    [const { OnceLock::new() }; VideoCodec::ALL.len()];
+
+/// [`opens_ten_bits`] once per encoder per process, with its own memory
+/// separate from the eight-bit one so a 10-bit refusal never makes a
+/// codec look unable to write eight bits.
+fn opens_ten_bits_here(codec: VideoCodec, encoder_name: &'static str) -> bool {
+    static KNOWN: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, bool>>> =
+        OnceLock::new();
+    let map = KNOWN.get_or_init(Default::default);
+    if let Ok(held) = map.lock()
+        && let Some(answer) = held.get(encoder_name).copied()
+    {
+        return answer;
+    }
+    let answer = opens_ten_bits(codec, encoder_name);
+    if let Ok(mut held) = map.lock() {
+        held.insert(encoder_name, answer);
+    }
+    answer
+}
+
+/// Opens `encoder_name` with `codec` at ten-bit pixel format, writing
+/// nothing, to prove ten bits really go through it on this machine.
+fn opens_ten_bits(codec: VideoCodec, encoder_name: &'static str) -> bool {
+    let Some(found) = encoder::find_by_name(encoder_name) else {
+        return false;
+    };
+    let options = EncodeOptions {
+        codec,
+        ten_bit: true,
+        ..EncodeOptions::default()
+    };
+    let tags = (
+        ffmpeg::color::Primaries::BT709,
+        ffmpeg::color::TransferCharacteristic::BT709,
+        ffmpeg::color::Space::BT709,
+    );
+    open_video(
+        encoder_name,
+        found,
+        Path::new("probe-ten.mp4"),
+        (1280, 720),
+        ffmpeg::Rational::new(30, 1),
+        &options,
+        tags,
+        None,
+        true,
+        Attempt::AsAsked,
+    )
+    .is_ok()
+}
+
 fn opens(codec: VideoCodec, encoder_name: &'static str) -> bool {
     let Some(found) = encoder::find_by_name(encoder_name) else {
         return false;
@@ -945,8 +1022,8 @@ fn implied_kbps(
 enum Attempt {
     /// Everything the export asked for.
     AsAsked,
-    /// The chip's own rate control, a bitrate it can hold, a declared rate
-    /// of 30 at most and no colour keys.
+    /// The chip's own rate control, a bitrate it can hold and no colour
+    /// keys, at the export's own frame rate.
     Plain,
     /// One of Android's own components, by name, asked plainly.
     Component(&'static str),
@@ -1044,14 +1121,12 @@ fn open_video(
     video.set_format(pixel_format);
     video.set_time_base(rate.invert());
     let fps = f64::from(rate.numerator()) / f64::from(rate.denominator().max(1));
-    // Asked plainly, a chip is told 30 at most: the rate is what it sizes
-    // its work by and may refuse past, while the frames' times come from
-    // the time base and are untouched.
-    video.set_frame_rate(Some(if plain && fps > 30.5 {
-        ffmpeg::Rational::new(30, 1)
-    } else {
-        rate
-    }));
+    // The rate is told as asked even when a chip is asked plainly: a
+    // MediaCodec component times its input queue and its frame-drop check
+    // against KEY_FRAME_RATE, so telling a 60 fps export it is 30 while
+    // frames arrive every 1/60 s drops frames or breaks its clock. A chip
+    // that cannot do the rate refuses the open and the next attempt runs.
+    video.set_frame_rate(Some(rate));
     let (primaries, transfer, matrix) = tags;
     // Asked plainly, no colour keys at all: an older codec2 component
     // refuses some it does not know, and untagged 8-bit video is read as

@@ -26,11 +26,13 @@
 //! thing this module exists never to do.
 //!
 //! The fetch lands the clip in the channel's `library/` folder, inside
-//! the database the person picked: fetched once, kept - the made
-//! projects read it from there - and never fetched again. A download
-//! that is cut off is taken up where it left, the way the models'
-//! downloads are, and a file that is already there is not asked for a
-//! second time.
+//! the database the person picked: the original file's own bytes from
+//! Google Drive or the link's host - never a preview, transcode or HTML
+//! page - verified as a playable video before it is allowed into the
+//! library, then kept and never fetched again. A download that is cut
+//! off is taken up from the byte it stopped on in the hidden `.fetch`
+//! staging folder, and a verified clip is recognised in O(1) by its
+//! receipt and exact size.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -38,7 +40,7 @@ use std::sync::atomic::AtomicBool;
 use concat_core::Halt;
 use serde::{Deserialize, Serialize};
 
-use crate::channel::{random_below, Channel};
+use crate::channel::{Channel, random_below};
 use crate::dirs::AppDirs;
 
 /// The pool's own file, in the channel's folder.
@@ -119,6 +121,7 @@ pub fn add(dirs: &AppDirs, channel: &Channel, name: &str, url: &str) -> Result<S
     if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < 12 {
         return Err(format!("{url:?} is not a download link"));
     }
+    crate::source_fetch::validate_source_url(url)?;
     let name = name.trim();
     let name = if name.is_empty() {
         derived_name(url)
@@ -216,17 +219,112 @@ pub fn pick(dirs: &AppDirs, channel: &Channel) -> Result<Pick, String> {
     Ok(Pick::One((*chosen).clone()))
 }
 
-/// One clip of the pool, fetched into the channel's library: the link
-/// downloaded with the resume the models' own downloads have - a cut
-/// connection is taken up where it left, a server that answers the
-/// whole file over a Range starts it over - and the file, once it is
-/// there, is never asked for again. Progress reports every couple of
-/// megabytes, the way a person can read.
+/// A verified clip already in the library, remembered so the next press
+/// checks one file's size rather than downloading or decoding again.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchReceipt {
+    file_name: String,
+    bytes: u64,
+}
+
+fn plain_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+}
+
+/// Whether a finished file is a video clip a project can read, not an
+/// HTML page, a Drive error screen or a still picture served for a link.
 ///
-/// The file is the clip's own name and id, with the link's own
-/// extension when it carries one: readable for the person browsing
-/// their database, unique for the projects that read it, and the same
-/// every time so a partial download is finished rather than doubled.
+/// Checks the container and its video track with FFmpeg, refuses still
+/// images and zero-length files, decodes the first picture, and on clips
+/// longer than four seconds decodes near the end too - the commonest
+/// silent failure of a cut-off download is a file whose opening plays
+/// and whose last seconds are missing.
+fn verify_video_file(path: &Path) -> Result<(), crate::source_fetch::VerifyError> {
+    use crate::source_fetch::VerifyError;
+    use concat_media::FrameSource;
+
+    let info = concat_media::probe(path).map_err(|error| {
+        VerifyError::corrupt(format!("the file is not a readable video: {error}"))
+    })?;
+    let video = info
+        .video
+        .as_ref()
+        .ok_or_else(|| VerifyError::not_video("the file has no video track".to_owned()))?;
+    let seconds = info.duration.map(|d| d.as_f64());
+    if seconds.is_some_and(|d| d <= 0.0) {
+        return Err(VerifyError::not_video(
+            "the clip has zero duration".to_owned(),
+        ));
+    }
+    let still_codec = matches!(
+        video.codec.as_str(),
+        "png" | "mjpeg" | "bmp" | "webp" | "tiff" | "jpeg2000"
+    );
+    if still_codec && seconds.is_none_or(|d| d <= 1.0) {
+        return Err(VerifyError::not_video(format!(
+            "the link served a still {} picture rather than a video clip",
+            video.codec
+        )));
+    }
+
+    let mut head = concat_media::Decoder::open(path, &concat_media::DecodeOptions::default())
+        .map_err(|error| VerifyError::corrupt(format!("cannot open the video decoder: {error}")))?;
+    match head.next_frame() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(VerifyError::corrupt(
+                "the video track decodes no frames at all".to_owned(),
+            ));
+        }
+        Err(error) => {
+            return Err(VerifyError::corrupt(format!(
+                "the first frame does not decode: {error}"
+            )));
+        }
+    }
+    drop(head);
+
+    if let Some(d) = seconds
+        && d > 4.0
+        && let Some(seek) = concat_core::time::Rational::approximate(d - 2.0)
+    {
+        let mut tail = concat_media::Decoder::open(
+            path,
+            &concat_media::DecodeOptions::default().starting_at(seek),
+        )
+        .map_err(|error| {
+            VerifyError::corrupt(format!("cannot read near the clip's end: {error}"))
+        })?;
+        match tail.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(VerifyError::corrupt(
+                    "nothing decodes near the end of the clip: the download is cut short"
+                        .to_owned(),
+                ));
+            }
+            Err(error) => {
+                return Err(VerifyError::corrupt(format!(
+                    "the end of the clip does not decode: {error}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One clip of the pool, fetched into the channel's library at the
+/// original file's own quality and verified before it lands.
+///
+/// Google Drive share links and confirmation pages are resolved through
+/// Drive's own download form with cross-host cookies, then the exact
+/// original bytes are pulled (with `Range` + `If-Range` resume when cut
+/// off) and checked by `verify_video_file`. A verified clip is kept in
+/// the library and never fetched again: a receipt beside the staging
+/// area names it and its exact byte size, and an older library file is
+/// verified once before being trusted or replaced. Progress reports
+/// bytes received and expected in total.
 pub fn fetch(
     dirs: &AppDirs,
     channel: &Channel,
@@ -234,85 +332,190 @@ pub fn fetch(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, Halt> {
+    use crate::source_fetch;
+    use std::time::Duration;
+
+    crate::source_fetch::validate_source_url(&source.url).map_err(Halt::Failed)?;
+
     let library = crate::channel::segments(dirs, channel).join(LIBRARY);
-    std::fs::create_dir_all(&library)
-        .map_err(|error| Halt::Failed(format!("could not make {}: {error}", library.display())))?;
-    let file = library.join(file_name(source));
-    if file.is_file() {
-        // Already fetched, once, and kept: the made projects read the
-        // clip from here, so the file is not re-asked for and not
-        // removed to save space. The one time it is not there - the
-        // person emptied their library - is the one time the download
-        // runs again.
-        log::info!("sources: {} is already in the library", source.name);
-        return Ok(file);
+    let staging = library.join(".fetch");
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| Halt::Failed(format!("could not make {}: {error}", staging.display())))?;
+
+    let receipt_path = staging.join(format!(
+        "{}.receipt.json",
+        source_fetch::staging_key(&source.id, &source.url)
+    ));
+    if let Some(receipt) = std::fs::read_to_string(&receipt_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<FetchReceipt>(&text).ok())
+        .filter(|receipt| plain_file_name(&receipt.file_name) && receipt.bytes > 0)
+    {
+        let target = library.join(&receipt.file_name);
+        if std::fs::metadata(&target)
+            .map(|meta| meta.is_file() && meta.len() == receipt.bytes)
+            .unwrap_or(false)
+        {
+            log::info!(
+                "sources: {} is already verified in the library",
+                source.name
+            );
+            return Ok(target);
+        }
     }
+
+    // A clip fetched by an older build sits directly in `library/`. Keep
+    // it when it really is a playable video (and write its receipt so
+    // later presses do not probe it again); replace it when it was an
+    // HTML page, an error screen or a cut-off file saved under the clip's
+    // name.
+    let legacy = library.join(file_name(source));
+    if legacy.is_file() {
+        match verify_video_file(&legacy) {
+            Ok(()) => {
+                let bytes = std::fs::metadata(&legacy).map(|m| m.len()).unwrap_or(0);
+                if bytes > 0 {
+                    if let Ok(text) = serde_json::to_vec(&FetchReceipt {
+                        file_name: file_name(source),
+                        bytes,
+                    }) {
+                        let _ = write_whole(&receipt_path, &text);
+                    }
+                    log::info!("sources: {} is already in the library", source.name);
+                    return Ok(legacy);
+                }
+            }
+            Err(why) => {
+                log::warn!(
+                    "sources: {} in the library is not a usable clip ({}) - fetching it fresh",
+                    legacy.display(),
+                    why.message
+                );
+                let _ = std::fs::remove_file(&legacy);
+            }
+        }
+    }
+
     log::info!(
         "sources: fetching {} of {} from {}",
         source.name,
         channel.name,
         source.url
     );
-    crate::models::download(&source.url, &file, 0, cancel, progress)?;
-    Ok(file)
-}
-
-/// The file a clip lands as: its name as the person knows it - readable
-/// in the library, and the bin's name for the made project - beside its
-/// id, so two clips of one name never share a file, and a partial
-/// download is always found again by the same name it started as. The
-/// link's own extension rides along when it carries one, so what the
-/// folder holds is what the link was; a link without one - a Drive
-/// `uc?export=download`, a CDN path with no dot - lands without one,
-/// and the probe that opens it says what it is.
-fn file_name(source: &Source) -> String {
-    let name: String = source
-        .name
-        .chars()
-        .map(|character| {
-            if character.is_alphanumeric() || matches!(character, '-' | '_') {
-                character
-            } else {
-                '-'
+    let http = |url: &str, headers: &[(String, String)]| {
+        let result = crate::net::get_unfollowed(
+            url,
+            Duration::from_secs(20),
+            Duration::from_secs(30),
+            crate::net::Trust::System,
+            &|request: ureq::Request| {
+                let mut request = request;
+                for (name, value) in headers {
+                    request = request.set(name.as_str(), value.as_str());
+                }
+                request
+            },
+        );
+        match result {
+            Ok(response) => Ok(source_fetch::HttpResponse::from_ureq(response)),
+            Err(failure) => {
+                let crate::net::Failure { error, cause, .. } = *failure;
+                let message = error.to_string();
+                match error {
+                    ureq::Error::Status(_, response) => {
+                        Ok(source_fetch::HttpResponse::from_ureq(response))
+                    }
+                    ureq::Error::Transport(_) => {
+                        let retryable = !matches!(
+                            cause,
+                            crate::net::Cause::Blocked
+                                | crate::net::Cause::Proxy
+                                | crate::net::Cause::Certificate
+                                | crate::net::Cause::Dns
+                        );
+                        Err(source_fetch::HttpError { message, retryable })
+                    }
+                }
             }
-        })
-        .collect();
-    // Trim the separators the map left at the ends, and cap it: a name
-    // a person pasted in whole is a name for the list, not for a path.
-    let name = name.trim_matches('-').chars().take(48).collect::<String>();
-    // Trimming again: a name cut at 48 can end where a separator
-    // landed, and a path never ends better in one than the name did.
-    let name = name.trim_matches('-').to_owned();
-    let name = if name.is_empty() {
-        "clip".to_owned()
-    } else {
-        name
+        }
     };
-    let extension = extension_of(&source.url);
-    if let Some(extension) = extension {
-        format!("{name}-{}.{}", source.id, extension)
-    } else {
-        format!("{name}-{}", source.id)
+    let fetched = match source_fetch::fetch(
+        &source.url,
+        &staging,
+        &source.id,
+        cancel,
+        progress,
+        &http,
+        &verify_video_file,
+    ) {
+        Ok(fetched) => fetched,
+        Err(source_fetch::FetchFailure::Cancelled) => return Err(Halt::Cancelled),
+        Err(source_fetch::FetchFailure::Failed(message)) => return Err(Halt::Failed(message)),
+    };
+
+    let mut final_name = source_fetch::target_file_name(
+        &source.name,
+        &source.id,
+        &source.url,
+        fetched.remote_filename.as_deref(),
+        &fetched.final_url,
+    );
+    if !plain_file_name(&final_name) {
+        final_name = file_name(source);
     }
+    let target = library.join(&final_name);
+    if let Err(error) = std::fs::rename(&fetched.staged, &target) {
+        if target.exists() && std::fs::remove_file(&target).is_ok() {
+            std::fs::rename(&fetched.staged, &target)
+        } else {
+            Err(error)
+        }
+    }
+    .map_err(|error| {
+        Halt::Failed(format!(
+            "could not move the verified clip to {}: {error}",
+            target.display()
+        ))
+    })?;
+
+    // A link-derived name (Drive's "view" or "Drive a1b2c3") becomes the
+    // file's real title once Drive tells us what the file is called, so
+    // projects and posts are named after the clip rather than its link.
+    if source_fetch::is_auto_name(&source.name, &source.url)
+        && let Some(title) = fetched
+            .remote_filename
+            .as_deref()
+            .and_then(source_fetch::remote_title)
+        && let Ok(mut pool) = list(dirs, channel)
+        && let Some(held) = pool.iter_mut().find(|held| held.id == source.id)
+    {
+        held.name = title;
+        if let Err(error) = write_pool(dirs, channel, &pool) {
+            log::warn!("sources: could not write the clip's real name: {error}");
+        }
+    }
+
+    if let Ok(text) = serde_json::to_vec(&FetchReceipt {
+        file_name: final_name.clone(),
+        bytes: fetched.bytes,
+    }) && let Err(error) = write_whole(&receipt_path, &text)
+    {
+        log::warn!("sources: could not write the library receipt: {error}");
+    }
+    source_fetch::discard_staging(&staging, &source.id, &source.url);
+    log::info!(
+        "sources: {} landed verified ({} bytes) at {}",
+        source.name,
+        fetched.bytes,
+        target.display()
+    );
+    Ok(target)
 }
 
-/// The extension a link's own path ends in, when it ends in one: the
-/// last dot's tail, letters and digits, one to five of them. `None` for
-/// no dot, a longer tail, a query - a link that names no file says so
-/// by naming none.
-fn extension_of(url: &str) -> Option<String> {
-    let path = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let last = path.rsplit('/').next().unwrap_or_default();
-    let extension = last.rsplit_once('.')?.1;
-    if (1..=5).contains(&extension.len())
-        && extension
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric())
-    {
-        return Some(extension.to_ascii_lowercase());
-    }
-    None
+/// The file an older fetch landed as, kept to find a library's existing
+/// clips: the person's name beside its id and the link's extension.
+fn file_name(source: &Source) -> String {
+    crate::source_fetch::file_name(&source.name, &source.id, &source.url)
 }
 
 /// A name for a clip whose person gave none: the last word of the
@@ -321,14 +524,7 @@ fn extension_of(url: &str) -> Option<String> {
 /// less is not one: a Drive `uc`, a CDN's `go`, a link to a front
 /// door - the host is the name that tells the person something.
 fn derived_name(url: &str) -> String {
-    let path = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let last = path.rsplit('/').next().unwrap_or_default();
-    let last = last.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(last);
-    if last.chars().count() >= 3 {
-        return last.to_owned();
-    }
-    path.split('/').next().unwrap_or(path).to_owned()
+    crate::source_fetch::derived_name(url)
 }
 
 /// The pool written whole, one motion - the pattern every small file of
@@ -576,92 +772,249 @@ mod tests {
     #[test]
     fn an_extension_is_found_or_not() {
         assert_eq!(
-            extension_of("https://example.com/a/b/clip.mp4").as_deref(),
+            crate::source_fetch::extension_of("https://example.com/a/b/clip.mp4").as_deref(),
             Some("mp4")
         );
         assert_eq!(
-            extension_of("https://example.com/a/b/clip.MOV").as_deref(),
+            crate::source_fetch::extension_of("https://example.com/a/b/clip.MOV").as_deref(),
             Some("mov")
         );
         assert_eq!(
-            extension_of("https://example.com/clip?x=1"),
+            crate::source_fetch::extension_of("https://example.com/clip?x=1"),
             None,
             "no dot in the path: none"
         );
-        assert_eq!(extension_of("https://example.com/uc?export=download"), None);
         assert_eq!(
-            extension_of("https://example.com/clip.notanextensionthatslong"),
+            crate::source_fetch::extension_of("https://example.com/uc?export=download"),
+            None
+        );
+        assert_eq!(
+            crate::source_fetch::extension_of("https://example.com/clip.notanextensionthatslong"),
             None
         );
     }
 
-    /// The fetch, end to end on a server of the test's own: the link
-    /// downloads into the library under the clip's own file name, a
-    /// cut-off download is finished from where it stopped, and a clip
-    /// already in the library is not asked for again.
+    /// Encodes a real, decodable H.264 clip larger than one network
+    /// buffer so a download and a resume move real video bytes.
+    fn test_clip_bytes() -> Vec<u8> {
+        use concat_core::frame::Frame;
+        use concat_core::time::FrameRate;
+        use concat_media::{EncodeOptions, Encoder, RateMode, VideoCodec};
+
+        let dir = scratch("fixture");
+        let path = dir.join("fixture.mp4");
+        let options = EncodeOptions {
+            codec: VideoCodec::H264,
+            preset: "ultrafast".to_owned(),
+            crf: 16,
+            rate_mode: RateMode::Vbr,
+            bitrate_kbps: 0,
+            ten_bit: false,
+            color_range: concat_media::ColorRange::Limited,
+            hardware: false,
+            threads: 0,
+            software_only: false,
+        };
+        let mut encoder =
+            Encoder::create(&path, 320, 180, FrameRate::THIRTY, &options).expect("encodes");
+        let mut seed: u32 = 0x1234_5678;
+        for _ in 0..90 {
+            let mut rgba = vec![0u8; 320 * 180 * 4];
+            for pixel in rgba.chunks_exact_mut(4) {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                pixel.copy_from_slice(&[
+                    (seed & 255) as u8,
+                    ((seed >> 8) & 255) as u8,
+                    ((seed >> 16) & 255) as u8,
+                    255,
+                ]);
+            }
+            let frame = Frame::from_rgba(320, 180, rgba).expect("RGBA frame");
+            encoder.write_frame(&frame).expect("writes a frame");
+        }
+        encoder.finish().expect("finishes the clip");
+        let bytes = std::fs::read(&path).expect("reads the clip");
+        assert!(
+            bytes.len() > 65_536,
+            "the fixture is larger than a read chunk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        bytes
+    }
+
+    /// The fetch, end to end on a server of the test's own: a bogus file
+    /// left under the clip's name by an older build is not trusted, the
+    /// real clip lands byte-for-byte as the server sent it, and a second
+    /// fetch answers from the library without touching the network.
     #[test]
     fn a_clip_is_fetched_once_and_kept() {
         use std::io::{Read, Write};
-        // A server that honours Range on one 64 KB file.
-        let body: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+
+        let body = test_clip_bytes();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
         let port = listener.local_addr().expect("an address").port();
-        // The thread has the body's own copy, so the assertion below can
-        // hold the body itself against what landed on the disk.
         let served = body.clone();
-        std::thread::spawn(move || {
-            // Two connections, no more: a second *network* attempt on
-            // this test would fail - which is how the test knows the
-            // library was used instead.
-            for stream in listener.incoming().take(2) {
-                let mut stream = stream.expect("a connection");
+        let server = std::thread::spawn(move || {
+            // Exactly one connection: a second network fetch finds the
+            // listener gone and fails.
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
                 let mut head = [0u8; 4096];
                 let read = stream.read(&mut head).unwrap_or(0);
-                let head = String::from_utf8_lossy(&head[..read]).to_string();
-                let from = head
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Range: bytes="))
-                    .and_then(|range| range.trim_end_matches('-').parse::<usize>().ok());
-                let (status, slice) = match from {
-                    Some(from) if from < served.len() => ("206 Partial Content", &served[from..]),
-                    _ => ("200 OK", &served[..]),
-                };
+                assert!(read > 0, "the client sent a request");
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    slice.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    served.len()
                 );
-                let _ = stream.write_all(slice);
+                let _ = stream.write_all(&served);
             }
         });
+
         let root = scratch("fetch");
         let dirs = dirs_at(&root);
         let channel = channel();
         let url = format!("http://127.0.0.1:{port}/clips/the-clip.mp4");
         let source = add(&dirs, &channel, "", &url).unwrap();
 
-        let cancel = AtomicBool::new(false);
-        // Half of it is already on the disk, as a cut-off download
-        // leaves it: the fetch takes it up from there.
-        let file = crate::channel::segments(&dirs, &channel)
+        // An older build's non-video file sitting in `library/`.
+        let legacy = crate::channel::segments(&dirs, &channel)
             .join(LIBRARY)
             .join(file_name(&source));
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, &body[..32_000]).expect("a partial");
-        let mut reports = 0;
-        fetch(&dirs, &channel, &source, &cancel, &mut |_, _| reports += 1)
-            .expect("the rest arrives");
-        assert_eq!(
-            std::fs::read(&file).expect("the clip"),
-            body,
-            "the halves join up"
-        );
-        assert!(reports > 0, "the fetch says how it goes");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"<html>quota exceeded</html>").expect("writes a bogus legacy");
 
-        // Already there: the same path, and the server is not asked -
-        // its second connection is still unused.
+        let cancel = AtomicBool::new(false);
+        let fetched = fetch(&dirs, &channel, &source, &cancel, &mut |_, _| {})
+            .expect("the real clip is fetched");
+        assert!(fetched.is_file());
+        assert_eq!(
+            std::fs::read(&fetched).expect("reads the clip"),
+            body,
+            "original bytes, unchanged"
+        );
+        server.join().expect("the server served one request");
+
+        // Already there: no server is listening any more, yet the fetch
+        // answers from the library at once.
         let again = fetch(&dirs, &channel, &source, &cancel, &mut |_, _| {}).expect("kept");
-        assert_eq!(again, file);
+        assert_eq!(again, fetched);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A download stopped part way is taken up from its partial bytes
+    /// with a `Range` request, and the resumed file is byte-identical to
+    /// the server's original.
+    #[test]
+    fn a_cut_off_clip_is_resumed_byte_exactly() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let body = test_clip_bytes();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let served = body.clone();
+        let server = std::thread::spawn(move || {
+            let first = listener
+                .incoming()
+                .next()
+                .expect("a first request")
+                .expect("ok");
+            let mut stream = first;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut head = [0u8; 4096];
+            let _ = stream.read(&mut head);
+            let slice = &served[..65_536];
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            );
+            let _ = stream.write_all(slice);
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(600));
+            for chunk in served[65_536..].chunks(8192) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+            drop(stream);
+
+            let mut second = listener
+                .incoming()
+                .next()
+                .expect("a second request")
+                .expect("ok");
+            second
+                .set_write_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut head = [0u8; 4096];
+            let read = second.read(&mut head).unwrap_or(0);
+            let text = String::from_utf8_lossy(&head[..read]).into_owned();
+            let from = text
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("range: bytes=")?
+                        .split('-')
+                        .next()?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .expect("the resumed fetch sends a Range header");
+            assert!(
+                from > 0 && from < served.len(),
+                "resume continues from a partial offset, from {from}"
+            );
+            let rest = &served[from..];
+            let _ = write!(
+                second,
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                from,
+                served.len() - 1,
+                served.len(),
+                rest.len()
+            );
+            let _ = second.write_all(rest);
+        });
+
+        let root = scratch("resume");
+        let dirs = dirs_at(&root);
+        let channel = channel();
+        let url = format!("http://127.0.0.1:{port}/clips/the-clip.mp4");
+        let source = add(&dirs, &channel, "Half", &url).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+        };
+        let first = fetch(&dirs, &channel, &source, &cancel, &mut |_, _| {});
+        stopper.join().unwrap();
+        assert_eq!(
+            first,
+            Err(Halt::Cancelled),
+            "the first fetch stops on cancel"
+        );
+
+        let cancel = AtomicBool::new(false);
+        let resumed = fetch(&dirs, &channel, &source, &cancel, &mut |_, _| {})
+            .expect("the cut-off download finishes from its Range");
+        server.join().expect("the server saw the resume");
+        assert_eq!(
+            std::fs::read(&resumed).expect("reads the resumed clip"),
+            body,
+            "the joined file is byte-identical to the original"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

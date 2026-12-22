@@ -220,6 +220,171 @@ pub fn run_on(
     result
 }
 
+/// Whether `codec` writes an HDR picture here: a profile that carries
+/// HDR (H.264 does not, and the alpha codecs are written SDR) and an
+/// encoder that actually opens at ten bits on this machine. False on a
+/// phone, whose MediaCodec encoders are fed eight bits only here, and on
+/// a computer without a working ten-bit encoder, so an HDR timeline
+/// tone-maps cleanly instead of failing at the encoder.
+///
+/// Probes once per process (see `VideoCodec::ten_bit_encodable`); call
+/// it off a window's thread.
+pub fn hdr_supported(codec: VideoCodec) -> bool {
+    codec != VideoCodec::H264 && !codec.keeps_alpha() && codec.ten_bit_encodable()
+}
+
+/// The engine's encoder for a quality policy's codec choice.
+pub fn video_codec(kind: crate::quality::Codec) -> VideoCodec {
+    match kind {
+        crate::quality::Codec::H264 => VideoCodec::H264,
+        crate::quality::Codec::Hevc => VideoCodec::Hevc,
+        crate::quality::Codec::Av1 => VideoCodec::Av1,
+    }
+}
+
+/// The deepest bit depth of the video files on `sequence` (the showing
+/// one when `None`), or 8 when none can be probed.
+///
+/// Probes at most four distinct files' headers, never decoding a frame,
+/// and stops early at the first ten-bit one, so it is cheap enough to run
+/// before choosing an export's colour depth. It exists so an automatic
+/// export does not hand ten-bit masters an eight-bit timeline default.
+pub fn timeline_source_bit_depth(
+    project: &concat_doc::Document<concat_doc::model::Model>,
+    sequence: Option<concat_doc::model::SequenceId>,
+) -> u8 {
+    use concat_doc::model::{Content, MediaKind};
+
+    let Some(sequence) = sequence.or(project.view.showing) else {
+        return 8;
+    };
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    'lanes: for (lane, _) in project.lanes.index().of(sequence) {
+        for (id, _, _) in project.items.index().on_lane(lane) {
+            let Some(item) = project.items.get(id) else {
+                continue;
+            };
+            let Content::Media(cut) = &item.content else {
+                continue;
+            };
+            let Some(media) = project.media.get(cut.media) else {
+                continue;
+            };
+            if media.kind != MediaKind::Video || media.path.is_empty() {
+                continue;
+            }
+            let path = std::path::PathBuf::from(&media.path);
+            if !paths.contains(&path) {
+                paths.push(path);
+                if paths.len() >= 4 {
+                    break 'lanes;
+                }
+            }
+        }
+    }
+    let mut deepest = 8_u8;
+    for path in paths {
+        if let Ok(info) = concat_media::probe(path)
+            && let Some(video) = info.video
+        {
+            deepest = deepest.max(video.bit_depth);
+            if deepest >= 10 {
+                break;
+            }
+        }
+    }
+    deepest
+}
+
+/// Checks that an exported file is a real, complete, playable video of
+/// the size, frame rate and depth that was asked for.
+///
+/// An encoder or muxer that stopped early can leave a file on disk and
+/// still report success; handing that file to a publisher uploads a
+/// broken clip. This refuses an empty file, a missing or wrong-sized
+/// picture, a frame rate other than the one requested, a ten-bit ask that
+/// came back eight-bit, or a file whose first frame (or tail, on a longer
+/// piece) does not decode.
+pub fn verify_output(
+    path: &str,
+    width: u32,
+    height: u32,
+    rate_num: i64,
+    rate_den: i64,
+    ten_bit: bool,
+) -> Result<(), String> {
+    use concat_media::FrameSource;
+
+    let meta = std::fs::metadata(path)
+        .map_err(|error| format!("the exported file is not on disk ({path}): {error}"))?;
+    if meta.len() == 0 {
+        return Err(format!("the exported file is empty ({path})"));
+    }
+    let info = concat_media::probe(path)
+        .map_err(|error| format!("the exported file does not open ({path}): {error}"))?;
+    let video = info
+        .video
+        .as_ref()
+        .ok_or_else(|| format!("the exported file has no video track ({path})"))?;
+    if video.width != width || video.height != height {
+        return Err(format!(
+            "the exported file is {}x{}, not {width}x{height} ({path})",
+            video.width, video.height
+        ));
+    }
+    let got = video.frame_rate.fps();
+    if i128::from(got.numerator()) * i128::from(rate_den)
+        != i128::from(rate_num) * i128::from(got.denominator())
+    {
+        return Err(format!(
+            "the exported file runs at {}/{} fps, not {rate_num}/{rate_den} fps ({path})",
+            got.numerator(),
+            got.denominator()
+        ));
+    }
+    if ten_bit && video.bit_depth < 10 {
+        return Err(format!(
+            "the exported file is {}-bit, not ten-bit ({path})",
+            video.bit_depth
+        ));
+    }
+    let mut decoder = concat_media::Decoder::open(path, &concat_media::DecodeOptions::default())
+        .map_err(|error| format!("the exported file cannot be decoded ({path}): {error}"))?;
+    match decoder.next_frame() {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(format!("the exported file has no decodable frame ({path})")),
+        Err(error) => {
+            return Err(format!(
+                "the exported file's first frame fails to decode ({path}): {error}"
+            ));
+        }
+    }
+    if let Some(duration) = info.duration
+        && duration.as_f64() > 6.0
+        && let Some(seek) = concat_core::time::Rational::approximate(duration.as_f64() - 2.0)
+    {
+        let mut tail = concat_media::Decoder::open(
+            path,
+            &concat_media::DecodeOptions::default().starting_at(seek),
+        )
+        .map_err(|error| format!("the exported file's tail does not open ({path}): {error}"))?;
+        match tail.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(format!(
+                    "the exported file ends early: nothing decodes near the end ({path})"
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "the exported file's tail fails to decode ({path}): {error}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The slot for the one export that can run at a time - enforced, not
 /// documented: a second export while one runs is refused instead of racing
 /// the first for its temp files and cancel flag.

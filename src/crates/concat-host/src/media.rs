@@ -87,6 +87,17 @@ pub struct VideoStreamInfo {
     pub frame_rate: f64,
     /// The exact fraction the engine actually works in, e.g. "30000/1001".
     pub frame_rate_fraction: String,
+    /// The exact rate the frames are indexed and captured at ("60/1").
+    ///
+    /// Equal to `frameRateFraction` for constant-rate footage. A
+    /// variable-rate recording - a phone clip or screen capture whose
+    /// motion runs at 60 and whose still stretches bring the average to
+    /// 23.3 - reports its grid here so a timeline built for it samples
+    /// every frame rather than skipping slots on an average rate.
+    pub cadence_fraction: String,
+    /// Bits a sample in the picture: 8 for ordinary SDR, 10 or more for
+    /// HDR and ten-bit masters.
+    pub bit_depth: u8,
     /// The levels the stream says its numbers span, "limited" or "full",
     /// or absent when the file says nothing - which a player then takes
     /// for limited.
@@ -166,9 +177,15 @@ impl MediaSummary {
     /// states one.
     pub fn to_new_media(&self) -> concat_doc::model::Media {
         let has_sound = self.audio.is_some() && self.kind != FileKind::Image;
-        let rate = self.video.as_ref().and_then(|video| {
-            let (num, den) = video.frame_rate_fraction.split_once('/')?;
+        let parse_rate = |fraction: &str| {
+            let (num, den) = fraction.split_once('/')?;
             concat_doc::Rate::new(num.trim().parse().ok()?, den.trim().parse().ok()?).ok()
+        };
+        // The cadence, not the average, is what `ReaderPool` indexes a
+        // variable-rate clip by: putting it on an average-rate timeline
+        // would skip and repeat frames while the picture moves.
+        let rate = self.video.as_ref().and_then(|video| {
+            parse_rate(&video.cadence_fraction).or_else(|| parse_rate(&video.frame_rate_fraction))
         });
         let mut streams: Vec<concat_doc::model::SoundStream> = Vec::new();
         if has_sound {
@@ -277,6 +294,12 @@ impl From<concat_media::MediaInfo> for MediaSummary {
                     video.frame_rate.fps().numerator(),
                     video.frame_rate.fps().denominator()
                 ),
+                cadence_fraction: format!(
+                    "{}/{}",
+                    video.cadence.fps().numerator(),
+                    video.cadence.fps().denominator()
+                ),
+                bit_depth: video.bit_depth,
                 color_range: video.color_range.map(|range| range.name().to_owned()),
                 color_space: match video.signal {
                     Signal::Hlg => ColorSpace::Hlg,
@@ -1158,6 +1181,7 @@ mod tests {
                 signal: Signal::Sdr,
                 keyframes: std::sync::Arc::from([]),
                 alpha: false,
+                bit_depth: 8,
             }),
             audio: None,
             audio_streams: Vec::new(),
@@ -1625,5 +1649,40 @@ mod tests {
         assert_eq!(small_frozen.size, concat_doc::model::Size::new(320, 180));
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A variable-rate clip that averages 23.976 but moves on a 60 fps
+    /// grid is placed on a 60 fps timeline, matching `ReaderPool`'s
+    /// indexing, and its ten-bit depth is carried in the summary.
+    #[test]
+    fn a_variable_rate_clip_keeps_its_capture_grid() {
+        let mut info = probed("phone.mp4", Some(concat_core::time::Rational::from_int(10)));
+        if let Some(video) = info.video.as_mut() {
+            video.frame_rate =
+                concat_core::time::FrameRate::new(concat_core::time::Rational::new(24_000, 1001));
+            video.cadence = concat_core::time::FrameRate::from_int(60);
+            video.bit_depth = 10;
+        }
+        let summary = MediaSummary::from(info);
+        let video = summary.video.as_ref().expect("a picture");
+        assert_eq!(video.frame_rate_fraction, "24000/1001");
+        assert_eq!(video.cadence_fraction, "60/1");
+        assert_eq!(video.bit_depth, 10);
+        let media = summary.to_new_media();
+        assert_eq!(media.rate, Some(concat_doc::Rate::FPS_60));
+
+        // A summary without a cadence (an older caller) falls back to its
+        // stated frame rate.
+        let mut legacy = summary;
+        legacy
+            .video
+            .as_mut()
+            .expect("a picture")
+            .cadence_fraction
+            .clear();
+        assert_eq!(
+            legacy.to_new_media().rate,
+            Some(concat_doc::Rate::FPS_23_976)
+        );
     }
 }

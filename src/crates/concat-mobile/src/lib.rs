@@ -357,15 +357,16 @@ fn place_at_end(session: &mut Session, media: Media) -> Result<(), String> {
     Ok(())
 }
 
-/// `frame` with the size and rate of a file's picture, 30 a second when
-/// the probe found no rate: what the first file on a timeline makes of
-/// it. None for a file with no picture.
+/// `frame` with the size, rate and colour of a file's picture, 30 a
+/// second when the probe found no rate: what the first file on a timeline
+/// makes of it. None for a file with no picture.
 fn framed_by(media: &Media, frame: Frame) -> Option<Frame> {
     let size = media.size?;
     Some(Frame {
         width: size.width,
         height: size.height,
         rate: media.rate.unwrap_or(Rate::FPS_30),
+        color: media.color.clone(),
         ..frame
     })
 }
@@ -454,6 +455,8 @@ mod tests {
                 height: 720,
                 frame_rate: 0.0,
                 frame_rate_fraction: rate.to_owned(),
+                cadence_fraction: rate.to_owned(),
+                bit_depth: 8,
                 color_range: None,
                 color_space: Default::default(),
             }),
@@ -487,6 +490,16 @@ mod tests {
         let pal = Rate::new(25, 1).ok();
         place_at_end(&mut session, video("/footage/b.mp4", 640, 360, pal)).expect("placed");
         assert_eq!(session.frame(), frame, "only the first sets it");
+    }
+
+    #[test]
+    fn the_first_picture_also_gives_the_timeline_its_colour() {
+        let mut session = session();
+        let mut hdr = video("/footage/hdr.mp4", 1920, 1080, Some(Rate::FPS_60));
+        hdr.color = concat_doc::model::ColorSpace::Hlg;
+        place_at_end(&mut session, hdr).expect("placed");
+        assert_eq!(session.frame().color, concat_doc::model::ColorSpace::Hlg);
+        assert_eq!(session.frame().rate, Rate::FPS_60);
     }
 
     #[test]

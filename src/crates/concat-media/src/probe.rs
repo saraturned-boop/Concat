@@ -58,6 +58,11 @@ pub struct VideoStream {
     /// Animation's. A proxy, which has none, would draw its clear parts
     /// opaque over the lanes below.
     pub alpha: bool,
+    /// Bits a sample in the picture's pixel format: 8 for SDR 8-bit
+    /// footage, 10 for HLG, PQ or ten-bit SDR, 12 or 16 for deeper formats.
+    /// Read from the pixel format's descriptor rather than the container's
+    /// bit-depth tag, which phone recordings often leave at zero.
+    pub bit_depth: u8,
 }
 
 /// What an audio stream looks like.
@@ -241,6 +246,7 @@ fn video_stream(
         signal,
         keyframes: keyframes(stream, origin),
         alpha: has_alpha(stream),
+        bit_depth: bit_depth(stream),
     })
 }
 
@@ -265,6 +271,26 @@ fn has_alpha(stream: &ffmpeg::format::stream::Stream<'_>) -> bool {
         .is_some_and(|descriptor| unsafe {
             (*descriptor.as_ptr()).flags & ffmpeg::sys::AV_PIX_FMT_FLAG_ALPHA as u64 != 0
         })
+}
+
+/// How many bits a sample the stream's pixel format holds; see
+/// [`VideoStream::bit_depth`].
+fn bit_depth(stream: &ffmpeg::format::stream::Stream<'_>) -> u8 {
+    // SAFETY: a live video stream's codec parameters; `format` holds an
+    // AVPixelFormat and `bits_per_raw_sample` is a plain integer field. A
+    // descriptor points into libavutil's static table.
+    let parameters = stream.parameters().as_ptr();
+    let format = unsafe { (*parameters).format };
+    let from_format = ffmpeg::format::Pixel::from(ffmpeg::sys::AVPixelFormat(format))
+        .descriptor()
+        .map_or(0, |descriptor| unsafe {
+            i64::from((*descriptor.as_ptr()).comp[0].depth)
+        });
+    let from_raw = unsafe { i64::from((*parameters).bits_per_raw_sample) };
+    [from_format, from_raw]
+        .into_iter()
+        .find_map(|depth| u8::try_from(depth).ok().filter(|bits| *bits > 0))
+        .unwrap_or(8)
 }
 
 /// The stream's keyframes from its container's index, in order; see
